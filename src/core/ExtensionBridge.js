@@ -389,7 +389,7 @@ export function establishBridgeConnection(extensionName) {
                 getContext,
                 getBridge: () => window.RPGBridge,
                 isGenerating,
-                generate: (prompt, responseLength) => executeFieldDefinitionPrompt(extensionName, prompt, responseLength),
+                generate: (prompt, responseLength, structured) => executeFieldDefinitionPrompt(extensionName, prompt, responseLength, structured),
             }));
             Object.assign(window.RPGBridge, createMessageScanner({
                 getContext,

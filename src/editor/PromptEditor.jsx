@@ -24,6 +24,8 @@ import DefinitionPresetControls from './DefinitionPresetControls';
 
 import { getCurrentTurnKey } from '../core/JSONTracker_Timeline.js';
 
+const guideKey = field => `${field.category}_${field.id}`;
+
 export default function PromptEditor({ onClose }) {
   const { trackerData, updateTrackerData } = useRPG();
   const [activeTab, setActiveTab] = useState('system');
@@ -72,6 +74,7 @@ export default function PromptEditor({ onClose }) {
   const definitionEditsRef = useRef({});
   const definitionEpochRef = useRef(0);
   const suggestionRef = useRef(null);
+  const bulkCheckpoint = useRef(null);
   const mountedRef = useRef(true);
   const definitionSourceRef = useRef(null);
   const previousDefinitionSourceRef = useRef(null);
@@ -85,7 +88,15 @@ export default function PromptEditor({ onClose }) {
     };
   }, []);
 
+  const discardBulkCheckpoint = () => {
+    if (bulkCheckpoint.current) {
+      bulkCheckpoint.current = null;
+      setSuggestionFeedback('');
+    }
+  };
+
   const replaceDefinitions = (definitions) => {
+    bulkCheckpoint.current = null;
     definitionEpochRef.current += 1;
     definitionsRef.current = definitions;
     setLocalDefObj(definitions);
@@ -108,6 +119,7 @@ export default function PromptEditor({ onClose }) {
     && definitionsRef.current === draft.definitions;
 
   const handleDefinitionChange = (fullKey, value) => {
+    discardBulkCheckpoint();
     definitionEditsRef.current[fullKey] = (definitionEditsRef.current[fullKey] || 0) + 1;
     const next = { ...definitionsRef.current, [fullKey]: value };
     definitionsRef.current = next;
@@ -117,6 +129,7 @@ export default function PromptEditor({ onClose }) {
   // Field names/styles keep their existing immediate save behavior. Guide text
   // stays in the editor draft until Save Changes, even through those own updates.
   const persistFieldStructure = (updatedCharacters, savedDefinitions = trackerData.globalDefinitions) => {
+    discardBulkCheckpoint();
     definitionEpochRef.current += 1;
     ownDefinitionUpdateRef.current = {
       characters: updatedCharacters,
@@ -142,6 +155,11 @@ export default function PromptEditor({ onClose }) {
     definition: String(definitionsRef.current[`${category}_${item.id}`] ?? ''),
   });
 
+  const checkpointIsCurrent = checkpoint => checkpoint
+    && checkpoint.scope === suggestionScope
+    && isDefinitionDraftCurrent(checkpoint.draft)
+    && window.RPGBridge?.latestSettings?.enabled !== false;
+
   const suggestGuidelines = async (fields, bulk = false) => {
     if (suggestionRef.current || !fields.length) return;
     const suggest = bulk ? window.RPGBridge?.suggestFieldDefinitions : window.RPGBridge?.suggestFieldDefinition;
@@ -149,37 +167,58 @@ export default function PromptEditor({ onClose }) {
       setSuggestionFeedback('The AI suggestion service is not ready. Refresh the page and try again.');
       return;
     }
-    if (bulk && suggestionScope === 'all') {
+
+    const resume = bulk && checkpointIsCurrent(bulkCheckpoint.current);
+    if (bulk && !resume && suggestionScope === 'all') {
       const existingCount = fields.filter(field => field.definition.trim()).length;
       if (existingCount && !window.confirm(`Generate guides for all ${fields.length} fields and replace ${existingCount} existing guidelines in this draft?`)) return;
     }
     const field = fields[0];
-    const key = bulk ? 'all' : `${field.category}_${field.id}`;
-    const draft = captureDefinitionDraft();
+    const key = bulk ? 'all' : guideKey(field);
+    const draft = resume ? bulkCheckpoint.current.draft : captureDefinitionDraft();
     const priorEdit = definitionEditsRef.current[key] || 0;
+    const checkpoint = resume ? bulkCheckpoint.current : { draft, scope: suggestionScope, accepted: {} };
+    if (bulk) bulkCheckpoint.current = checkpoint;
+
     const isCurrent = () => {
       if (!mountedRef.current || suggestionRef.current !== draft) return false;
-      if (bulk) return isDefinitionDraftCurrent(draft);
+      if (bulk) return bulkCheckpoint.current === checkpoint && checkpointIsCurrent(checkpoint);
       return isDefinitionSourceCurrent(draft) && (definitionEditsRef.current[key] || 0) === priorEdit;
     };
+    const progressText = () => `${Object.keys(checkpoint.accepted).length} of ${fields.length} guides ready`;
+    const onProgress = accepted => {
+      if (!isCurrent()) return;
+      Object.assign(checkpoint.accepted, accepted);
+      setSuggestionFeedback(`${progressText()}…`);
+    };
+
     suggestionRef.current = draft;
     setSuggestingKey(key);
-    setSuggestionFeedback(bulk ? `Suggesting guides for ${fields.length} fields…` : `Suggesting a short guide for ${field.name}…`);
+    setSuggestionFeedback(bulk ? `${progressText()}…` : `Suggesting a short guide for ${field.name}…`);
     try {
-      const result = bulk ? await suggest(fields, { isCurrent }) : await suggest(field);
-      if (!isCurrent()) throw new Error('Draft changed');
       if (bulk) {
-        // The service returns the complete validated set only after every batch succeeds.
-        replaceDefinitions({ ...draft.definitions, ...result });
+        const missing = fields.filter(item => !Object.hasOwn(checkpoint.accepted, guideKey(item)));
+        const result = await suggest(missing, { isCurrent, onProgress });
+        if (!isCurrent()) throw new Error('Draft changed');
+        // The returned map also supports older services without progress notifications.
+        replaceDefinitions({ ...draft.definitions, ...checkpoint.accepted, ...result });
         setSuggestionFeedback(`Suggested ${fields.length} field guides. Edit them as needed, then Save Changes.`);
       } else {
+        const result = await suggest(field);
+        if (!isCurrent()) throw new Error('Draft changed');
         handleDefinitionChange(key, result);
         setSuggestionFeedback(`Suggested guide for ${field.name}. Edit it as needed, then Save Changes.`);
       }
     } catch (error) {
-      if (mountedRef.current) setSuggestionFeedback(isCurrent()
-        ? (error?.message || 'Could not suggest guidelines. Your draft was kept. Please try again.')
-        : 'Suggestion discarded because the field or draft changed. Your edits were kept.');
+      if (!mountedRef.current) return;
+      if (!isCurrent()) {
+        setSuggestionFeedback('Suggestion discarded because the field or draft changed. Your edits were kept.');
+      } else if (bulk) {
+        const reason = error?.code === 'INCOMPLETE_FIELD_GUIDES' ? error.message : 'The AI request did not finish.';
+        setSuggestionFeedback(`${reason} ${progressText()}. Retry remaining to continue in this editor.`);
+      } else {
+        setSuggestionFeedback(error?.message || 'Could not suggest a guide. Please try again.');
+      }
     } finally {
       if (suggestionRef.current === draft) {
         suggestionRef.current = null;
@@ -309,6 +348,8 @@ export default function PromptEditor({ onClose }) {
   ];
   const emptyFields = suggestionFields.filter(field => !field.definition.trim());
   const bulkFields = suggestionScope === 'all' ? suggestionFields : emptyFields;
+  const canResume = !suggestingKey && checkpointIsCurrent(bulkCheckpoint.current);
+  const remainingCount = canResume ? bulkFields.length - Object.keys(bulkCheckpoint.current.accepted).length : 0;
 
   useEffect(() => {
     setLocalMergedHeader(trackerData.systemPromptHeader_merged ?? DEFAULT_PROMPT_HEADER_MERGED);
@@ -371,7 +412,10 @@ export default function PromptEditor({ onClose }) {
   ];
 
   const handleWorldSchemaChange = (key, value, typeOpts) => {
-    if (key === 'relationsFieldType') definitionEpochRef.current += 1;
+    if (key === 'relationsFieldType') {
+      discardBulkCheckpoint();
+      definitionEpochRef.current += 1;
+    }
     let updates = { [key]: value };
     if (typeOpts) {
       const opt = typeOpts.find(o => o.v === value);
@@ -1075,7 +1119,10 @@ export default function PromptEditor({ onClose }) {
                 <select
                   aria-label="Suggest All scope"
                   value={suggestionScope}
-                  onChange={event => setSuggestionScope(event.target.value)}
+                  onChange={event => {
+                    discardBulkCheckpoint();
+                    setSuggestionScope(event.target.value);
+                  }}
                   disabled={Boolean(suggestingKey)}
                 >
                   <option value="empty">Empty fields only ({emptyFields.length})</option>
@@ -1084,12 +1131,12 @@ export default function PromptEditor({ onClose }) {
                 <button
                   type="button"
                   className="rpg-btn-sm"
-                  aria-label="Suggest All"
+                  aria-label={canResume ? 'Retry remaining' : 'Suggest All'}
                   aria-busy={suggestingKey === 'all'}
                   disabled={Boolean(suggestingKey) || !bulkFields.length}
                   onClick={() => suggestGuidelines(bulkFields, true)}
                 >
-                  {suggestingKey === 'all' ? 'Suggesting…' : 'Suggest All'}
+                  {suggestingKey === 'all' ? 'Suggesting…' : canResume ? `Retry remaining (${remainingCount})` : 'Suggest All'}
                 </button>
               </div>
               <div className={styles.suggestionFeedback} role="status" aria-live="polite" aria-atomic="true">{suggestionFeedback}</div>

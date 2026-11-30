@@ -25,6 +25,7 @@ async function loadModel(options = {}) {
             return '{}';
         },
     };
+    Object.assign(host, options.host);
     const overrides = {
         getContext: () => host,
         extension_settings: { tracker: settings, extension_prompts: {} },
@@ -104,12 +105,47 @@ test('existing quiet generation retains its positional call and prompt cleanup b
     assert.equal(model.rawCalls.length, 0);
 });
 
-test('batched field suggestions pass the requested response budget to the host raw API', async () => {
+test('older hosts serve structured batches through generateRaw with the requested response budget', async () => {
     const model = await loadModel();
-    await model.api.executeFieldDefinitionPrompt('tracker', 'batch', 1280);
+    await model.api.executeFieldDefinitionPrompt('tracker', 'batch', 1280, true);
     await model.api.executeFieldDefinitionPrompt('tracker', 'single');
     assert.equal(model.rawCalls[0].responseLength, 1280);
     assert.equal(model.rawCalls[1].responseLength, undefined);
     assert.equal(model.rawCalls[0].trimNames, false);
     assert.equal(model.prompts.length, 0);
+});
+
+test('structured guides read the provider text before ST cleans chat output', async () => {
+    const text = '[{"key":"profile_Name","guideline":"Track the displayed name."}]';
+    const calls = [];
+    const model = await loadModel({
+        raw: () => text.slice(0, -1), // Simulate a chat stop string trimming the closing bracket.
+        host: {
+            mainApi: 'openai',
+            async generateRawData(params) {
+                calls.push(params);
+                assert.equal(model.window.RPGBridge.isQuietUpdating, true);
+                await model.window.fetch('/api/backends/chat-completions/generate', {
+                    body: JSON.stringify({ model: 'default', messages: [] }),
+                });
+                return { choices: [{ message: { content: text } }] };
+            },
+            extractMessageFromData(data, api) {
+                assert.equal(api, 'openai');
+                return data.choices[0].message.content;
+            },
+        },
+        settings: { useCustomModel: true, customModel: 'guide-model' },
+    });
+
+    assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'batch', 1280, true), text);
+    assert.equal(calls[0].api, 'openai');
+    assert.equal(calls[0].responseLength, 1280);
+    assert.equal(calls[0].prompt, 'batch');
+    assert.equal(JSON.parse(model.requests[0][1].body).model, 'guide-model');
+    assert.equal(model.window.fetch, model.originalFetch);
+    assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'plain'), text.slice(0, -1));
+    assert.equal(await model.api.executeMessageScanPrompt('tracker', 'scan'), text.slice(0, -1));
+    assert.equal(calls.length, 1);
+    assert.equal(model.rawCalls.length, 2);
 });

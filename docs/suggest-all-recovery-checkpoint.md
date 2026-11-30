@@ -9,6 +9,12 @@ by key and retain validated work in the open editor. Recover from malformed
 responses with bounded smaller requests and retry only outstanding fields.
 Structured batch text should bypass roleplay formatting on supported hosts.
 
-Validation pending: malformed/partial/provider failure, 71 fields, progress in
-both fill modes, edit/turn/close safety, desktop/mobile, build and tracked bundle.
-Repo source and local QA fixture only. Verify remote main after publishing.
+Reproduced the 1.5.0 error by omitting one field in the ninth batch of a
+71-field run. All 167 automated tests passed for 1.5.1, and the production
+build generated the tracked bundle.
+
+Five browser scenarios passed using SillyTavern 1.19.0 and simulated AI
+responses. All 71 empty fields received their own guides despite missing or
+malformed output. In Regenerate All, a connection failure after 56 of 72 guides
+left 16 to retry. Save Changes persisted the completed draft when reopened.
+Cancel, editing during generation, and switching chats preserved user data.

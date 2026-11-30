@@ -117,9 +117,14 @@ waiting, your edit wins over the late AI result. Errors keep the existing text i
 
 **Suggest All** fills the empty guidelines across all three groups. Choose the
 all-fields option and confirm to regenerate existing guides too. The AI receives
-up to eight fields per request. The editor applies the suggestions together after
-every batch succeeds. Edit the results, then use **Save Changes** for this chat
-or **Save to Server** for a reusable preset.
+up to eight fields per request. The progress count shows how many valid guides
+are ready. For an incomplete reply, the tracker can request the missing fields
+in smaller groups or individually. If generation stops, keep the editor open
+and choose **Retry remaining** to continue from that count. Editing a guideline,
+switching scope or chat, or closing the editor starts a fresh run.
+
+Once all guides are ready, they appear together in the editable draft. Use
+**Save Changes** for this chat or **Save to Server** for a reusable preset.
 
 ## In-story time for World Events
 

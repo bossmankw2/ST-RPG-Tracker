@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.1 — 2026-11-30
+
+- Recover valid field guides from partial and wrapped AI replies using exact field keys. Request missing guides in smaller groups with a limited number of automatic retries.
+- Show Suggest All progress. **Retry remaining** continues an interrupted run in the same open editor and reuses its validated guides. The completed set still goes into an editable draft.
+- Use SillyTavern’s unformatted provider text for structured batches when available so chat display formatting can no longer strip valid JSON delimiters.
+
 ## 1.5.0 — 2026-11-24
 
 - Reorder World Events with drag, touch or keyboard, or use **Sort by Time** to order comparable story starts. The chat stores the resulting sequence and includes it in recall. Ties retain their order and ambiguous timestamps stay in place.

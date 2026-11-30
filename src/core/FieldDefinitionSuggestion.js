@@ -29,7 +29,10 @@ Use the supplied field name, category, type, limits, and existing guideline only
 For a profile field, explain the relevant descriptive information. For a status or relationship metric, explain the meaning of the value and respect any supplied type and limits. Do not add limits that were not supplied.`;
 
 export function buildFieldDefinitionPrompt(field) {
-    const metadata = fieldMetadata(field);
+    return singlePrompt(fieldMetadata(field));
+}
+
+function singlePrompt(metadata) {
     return `[RPG TRACKER: SUGGEST ONE FIELD GUIDELINE]
 ${guideInstructions}
 Return ONLY the suggested guideline as plain text: one or two short sentences, at most 50 words. No heading, label, commentary, markdown, JSON, quotation marks, or roleplay.
@@ -56,6 +59,7 @@ export function normalizeFieldDefinitionSuggestion(output) {
 }
 
 const batchSize = 8;
+const maxRecoveryRequests = 4;
 
 function bulkMetadata(fields) {
     if (!Array.isArray(fields)) throw new Error('Choose a list of fields for Suggest All.');
@@ -79,27 +83,72 @@ Input JSON:
 ${JSON.stringify(batch)}`;
 }
 
-function readBatch(output, batch) {
-    const invalid = () => new Error('The AI returned an incomplete or invalid set of field guidelines. Please try again.');
-    if (typeof output !== 'string') throw invalid();
-    // Some providers wrap structured replies in a reasoning block or a JSON fence.
-    let text = output.trim().replace(/^<(think|analysis)\b[^>]*>[\s\S]*?<\/\1\s*>/i, '').trim();
-    const fence = text.match(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i);
-    if (fence) text = fence[1];
-    let rows;
+// JSON.parse silently uses the last value for repeated object members. In a
+// field map (or a row with two "key" members), that loses the intended identity.
+function hasRepeatedMembers(json) {
+    const objects = [];
+    for (const match of json.matchAll(/("(?:\\.|[^"\\])*")(\s*:)?|[{}]/g)) {
+        if (match[0] === '{') objects.push(new Set());
+        else if (match[0] === '}') objects.pop();
+        else if (match[2]) {
+            const key = JSON.parse(match[1]);
+            const members = objects.at(-1);
+            if (members.has(key)) return true;
+            members.add(key);
+        }
+    }
+    return false;
+}
+
+function batchRows(output) {
+    if (typeof output !== 'string') return [];
+    const text = output.trim().replace(/^(?:<(think|analysis)\b[^>]*>[\s\S]*?<\/\1\s*>\s*)+/i, '');
+    if (/<\/?(?:think|analysis)\b/i.test(text)) return [];
+    // A single JSON document may be fenced or surrounded by a short preamble.
+    // Multiple documents, truncated output or unmatched brackets fail parsing.
+    const start = text.search(/[\[{]/);
+    if (start < 0) return [];
+    const end = Math.max(text.lastIndexOf('}'), text.lastIndexOf(']'));
+    const json = text.slice(start, end + 1);
+    let data;
     try {
-        rows = JSON.parse(text);
+        data = JSON.parse(json);
     } catch {
-        throw invalid();
+        return [];
     }
-    if (!Array.isArray(rows) || rows.length !== batch.length) throw invalid();
+    if (hasRepeatedMembers(json)) return [];
+    if (Array.isArray(data)) return data;
+    if (!data || typeof data !== 'object') return [];
+    if (Object.hasOwn(data, 'guidelines')) data = data.guidelines;
+    if (Array.isArray(data)) return data;
+    if (!data || typeof data !== 'object') return [];
+    return Object.entries(data).map(([key, guideline]) => ({ key, guideline }));
+}
+
+function readBatch(output, batch) {
     const expected = new Set(batch.map(field => field.key));
-    const result = {};
-    for (const row of rows) {
-        if (!row || !expected.delete(row.key) || Object.keys(row).length !== 2) throw invalid();
-        result[row.key] = normalizeFieldDefinitionSuggestion(row.guideline);
+    const seen = new Set();
+    const accepted = {};
+    for (const row of batchRows(output)) {
+        if (!expected.has(row?.key)) continue;
+        if (seen.has(row.key)) {
+            delete accepted[row.key];
+            continue;
+        }
+        seen.add(row.key);
+        try {
+            accepted[row.key] = normalizeFieldDefinitionSuggestion(row.guideline);
+        } catch {
+            // Other independently identified rows can still be used.
+        }
     }
-    return result;
+    return accepted;
+}
+
+function incomplete(field, reason) {
+    const error = new Error(`${reason} The next field is "${field.name}" (${field.category}). Try again, or use Suggest on that field.`);
+    error.code = 'INCOMPLETE_FIELD_GUIDES';
+    return error;
 }
 
 // Both actions share the same busy flag, including the gaps between batch requests.
@@ -139,18 +188,58 @@ export function createFieldDefinitionSuggester({ getContext, getBridge, isGenera
         });
     }
 
-    function suggestFieldDefinitions(fields, { isCurrent } = {}) {
+    function suggestFieldDefinitions(fields, { isCurrent, onProgress } = {}) {
         return run(async assertCurrent => {
             const metadata = bulkMetadata(fields);
             const results = {};
-            for (let start = 0; start < metadata.length; start += batchSize) {
+            let retries = 0;
+
+            async function request(batch, recovery = false) {
                 assertCurrent();
-                const batch = metadata.slice(start, start + batchSize);
-                // Several JSON entries need more output room than a typical short story reply.
-                const output = await generate(batchPrompt(batch), 256 + 128 * batch.length);
-                assertCurrent();
-                Object.assign(results, readBatch(output, batch));
+                if (recovery && ++retries > maxRecoveryRequests) {
+                    throw incomplete(batch[0], 'Some fields still need valid AI guidelines.');
+                }
+
+                let accepted;
+                if (recovery && batch.length === 1) {
+                    // With just one target, the normal plain-text Suggest format
+                    // avoids asking the model to reproduce a JSON key again.
+                    const { key, ...field } = batch[0];
+                    const output = await generate(singlePrompt(field), 384);
+                    assertCurrent();
+                    let guideline;
+                    try {
+                        guideline = normalizeFieldDefinitionSuggestion(output);
+                    } catch {
+                        throw incomplete(field, 'The AI did not return a valid guideline for this field.');
+                    }
+                    // A preamble before an echoed JSON response is still structured
+                    // output and may refer to another field.
+                    if (/[{[]\s*["{[]/.test(guideline)) {
+                        throw incomplete(field, 'The AI returned structured data for an individual guideline.');
+                    }
+                    accepted = { [key]: guideline };
+                } else {
+                    const output = await generate(batchPrompt(batch), 256 + 128 * batch.length, true);
+                    assertCurrent();
+                    accepted = readBatch(output, batch);
+                }
+
+                const missing = batch.filter(field => !Object.hasOwn(accepted, field.key));
+                if (Object.keys(accepted).length) {
+                    Object.assign(results, accepted);
+                    onProgress?.(accepted);
+                }
+                const size = Math.ceil(batch.length / 2);
+                for (let i = 0; i < missing.length; i += size) {
+                    await request(missing.slice(i, i + size), true);
+                }
             }
+
+            for (let start = 0; start < metadata.length; start += batchSize) {
+                await request(metadata.slice(start, start + batchSize));
+            }
+            assertCurrent();
             return results;
         }, isCurrent);
     }

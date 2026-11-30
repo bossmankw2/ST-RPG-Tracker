@@ -62,20 +62,29 @@ export async function executeMessageScanPrompt(extensionName, prompt) {
 }
 
 /** Suggest editable field guidance without adding chat history or saving tracker data. */
-export async function executeFieldDefinitionPrompt(extensionName, prompt, responseLength) {
-    return executeRawTrackerPrompt(extensionName, prompt, responseLength);
+export async function executeFieldDefinitionPrompt(extensionName, prompt, responseLength, structured = false) {
+    return executeRawTrackerPrompt(extensionName, prompt, responseLength, structured);
 }
 
-async function executeRawTrackerPrompt(extensionName, prompt, responseLength) {
+async function executeRawTrackerPrompt(extensionName, prompt, responseLength, structured = false) {
     const context = getContext();
-    if (typeof context?.generateRaw !== 'function') {
+    const useRawData = structured && typeof context?.generateRawData === 'function'
+        && typeof context.extractMessageFromData === 'function';
+    if (!useRawData && typeof context?.generateRaw !== 'function') {
         throw new Error('This SillyTavern version does not provide the raw generation API.');
     }
     if (globalThis.rpgTracker_isQuietUpdating || window.RPGBridge?.isQuietUpdating) {
         throw new Error('Another tracker update is already running. Please wait for it to finish.');
     }
-    return executeWithModelOverride(extensionName, null,
-        () => context.generateRaw({ prompt, trimNames: false, responseLength }), false, false);
+    return executeWithModelOverride(extensionName, null, async () => {
+        if (useRawData) {
+            // Chat display regexes and stop-string trimming can remove JSON delimiters.
+            const api = context.mainApi;
+            const data = await context.generateRawData({ prompt, api, responseLength });
+            return context.extractMessageFromData(data, api);
+        }
+        return context.generateRaw({ prompt, trimNames: false, responseLength });
+    }, false, false);
 }
 
 async function executeWithModelOverride(extensionName, customModel, generate, clearExtensionPrompt, restorePrompt) {
