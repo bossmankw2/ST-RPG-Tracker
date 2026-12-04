@@ -16,7 +16,13 @@ SillyTavern account storage confirmed both preset overwrite flows. The full
 suite passed 169 tests at this checkpoint.
 
 The follow-up report shows two guides recovered per retry in a 97-field run.
-Add a model picker to Field Definitions for individual, bulk and resumed
-requests. Default to the tracker configuration and keep accepted guides when
-switching the model before a retry. Verify the outgoing model and the host
-chat settings before publishing the updated bundle.
+The updated mobile browser test completed 97 unique fields in one click with
+a simulated prose-only provider, then verified the saved guides on reopening.
+
+Tested the Field Definitions model picker on native 1.19.0 chat and text
+completions with controlled provider responses. The outbound requests carried
+the chosen model for individual, bulk and fallback requests. After a simulated
+rate limit with three of eleven guides ready, switching models sent exactly the
+eight remaining fields. Account settings retained separate preferences for both
+providers. Ordinary chat generation still used its original model. The release
+build passed and all 174 automated tests passed.

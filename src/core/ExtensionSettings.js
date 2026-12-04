@@ -16,7 +16,8 @@ export const defaultSettings = {
     fieldDefinitionPresets: [],
     croppedAvatars: {},
     useCustomModel: false,
-    customModel: ""
+    customModel: "",
+    fieldSuggestionModels: {}
 };
 
 export function backupSettingsToLocalStorage(extensionName) {

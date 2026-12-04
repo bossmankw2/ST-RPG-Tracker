@@ -15,7 +15,7 @@ async function loadModel(options = {}) {
     const originalAjax = (...args) => { requests.push(args); return {}; };
     const window = { RPGBridge: { latestSettings: settings, isQuietUpdating: false }, fetch: originalFetch };
     const jquery = Object.assign(() => {}, { ajax: originalAjax });
-    const context = vm.createContext({ window, $: jquery, console });
+    const context = vm.createContext({ window, $: jquery, console, AbortController });
     const host = options.missingRaw ? {} : {
         async generateRaw(params) {
             rawCalls.push(params);
@@ -26,19 +26,24 @@ async function loadModel(options = {}) {
         },
     };
     Object.assign(host, options.host);
-    const overrides = {
-        getContext: () => host,
-        extension_settings: { tracker: settings, extension_prompts: {} },
+    const scriptExports = {
         generateQuietPrompt: async (...args) => { quietCalls.push(args); return 'quiet-result'; },
         setExtensionPrompt: (...args) => prompts.push(args),
         extension_prompt_types: { IN_PROMPT: 0, IN_CHAT: 1 },
         extension_prompt_roles: { SYSTEM: 0 },
+        getMaxResponseTokens: () => 456,
+        createRawPrompt: (text, api) => `formatted for ${api}: ${text}`,
+    };
+    const overrides = {
+        ...scriptExports,
+        getContext: () => host,
+        extension_settings: { tracker: settings, extension_prompts: {} },
     };
     const imported = new Map([...source.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)]
         .map(([, names, specifier]) => [specifier, names.split(',').map(name => name.trim())]));
     const entry = new vm.SourceTextModule(source, { context });
     await entry.link(specifier => {
-        const names = imported.get(specifier);
+        const names = specifier.endsWith('/script.js') ? Object.keys(scriptExports) : imported.get(specifier);
         return new vm.SyntheticModule(names, function () {
             for (const name of names) this.setExport(name, overrides[name] ?? (() => ''));
         }, { context });
@@ -148,4 +153,104 @@ test('structured guides read the provider text before ST cleans chat output', as
     assert.equal(await model.api.executeMessageScanPrompt('tracker', 'scan'), text.slice(0, -1));
     assert.equal(calls.length, 1);
     assert.equal(model.rawCalls.length, 2);
+});
+
+test('explicit guideline model uses a request-local chat payload with the active settings and leaves other requests alone', async () => {
+    for (const useCustomModel of [false, true]) {
+        const payloads = [];
+        const connection = { custom_url: 'https://example.test/connection', chat_completion_source: 'custom' };
+        const model = await loadModel({
+            host: {
+                mainApi: 'openai', chatCompletionSettings: connection,
+                ChatCompletionService: {
+                    presetToGeneratePayload(preset, _, request) {
+                        assert.equal(model.window.fetch, model.originalFetch);
+                        assert.equal(model.jquery.ajax, model.originalAjax);
+                        return { ...connection, ...preset, ...request };
+                    },
+                    async sendRequest(data, extract, signal) {
+                        assert.equal(extract, true);
+                        assert.equal(signal.aborted, false);
+                        assert.equal(model.window.RPGBridge.isQuietUpdating, true);
+                        await model.window.fetch('/unrelated', { body: JSON.stringify({ model: 'another-extension' }) });
+                        payloads.push(data);
+                        return { content: 'A guide.', reasoning: 'Hidden.' };
+                    },
+                },
+            },
+            settings: { useCustomModel, customModel: 'general-tracker' },
+        });
+        assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'a field', 1280, true, ' other-model '), 'A guide.');
+        assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'one', undefined, false, 'other-model'), 'A guide.');
+        assert.equal(payloads[0].model, 'other-model');
+        assert.equal(payloads[0].openai_max_tokens, 1280);
+        assert.equal(payloads[0].custom_url, connection.custom_url);
+        assert.equal(payloads[0].messages.length, 1);
+        assert.equal(payloads[0].messages[0].role, 'user');
+        assert.equal(payloads[0].messages[0].content, 'a field');
+        assert.equal(payloads[1].openai_max_tokens, undefined, 'single request inherits host token budget');
+        assert.equal(model.rawCalls.length, 0);
+        assert.equal(JSON.parse(model.requests[0][1].body).model, 'another-extension');
+        assert.equal(model.window.RPGBridge.latestSettings.customModel, 'general-tracker');
+        assert.equal(model.window.RPGBridge.isQuietUpdating, false);
+    }
+});
+
+test('text-completion guideline model uses native prompt formatting, server settings and output length', async () => {
+    const payloads = [];
+    const model = await loadModel({ host: {
+        mainApi: 'textgenerationwebui', textCompletionSettings: { type: 'ollama' },
+        TextCompletionService: {
+            presetToGeneratePayload(preset, _, request) { return { ...request, max_tokens: preset.genamt }; },
+            sendRequest(data) {
+                payloads.push(data);
+                return { content: 'An editable guide.' };
+            },
+        },
+    } });
+    for (const budget of [1280, undefined]) {
+        assert.equal(await model.api.executeFieldDefinitionPrompt('t', 'field only', budget, !!budget, 'guides'), 'An editable guide.');
+    }
+    assert.equal(payloads[0].prompt, 'formatted for textgenerationwebui: field only');
+    assert.equal(payloads[0].model, 'guides');
+    assert.equal(payloads[0].max_tokens, 1280);
+    assert.equal(payloads[1].max_tokens, 456);
+});
+
+test('explicit model selection honours host stop and restores pending state after failure', async () => {
+    const { EventEmitter } = require('node:events');
+    const events = new EventEmitter();
+    const host = {
+        eventSource: events, eventTypes: { GENERATION_STOPPED: 'stop' }, mainApi: 'openai',
+        ChatCompletionService: {
+            presetToGeneratePayload: (_, __, request) => request,
+            async sendRequest(_, __, signal) {
+                events.emit('stop');
+                signal.throwIfAborted();
+            },
+        },
+    };
+    const model = await loadModel({ host });
+    await assert.rejects(model.api.executeFieldDefinitionPrompt('t', 'p', undefined, false, 'chosen'), { name: 'AbortError' });
+    assert.equal(events.listenerCount('stop'), 0);
+    assert.equal(model.window.RPGBridge.isQuietUpdating, false);
+    assert.equal(model.window.fetch, model.originalFetch);
+});
+
+test('unavailable per-request model API and fixed-model connections keep the default usable', async () => {
+    const service = { presetToGeneratePayload() {}, sendRequest() { assert.fail('not supported'); } };
+    for (const host of [
+        { mainApi: 'openai' },
+        { mainApi: 'novel' },
+        { mainApi: 'openai', chatCompletionSettings: { chat_completion_source: 'azure_openai' }, ChatCompletionService: service },
+        ...['koboldcpp', 'huggingface'].map(type => ({
+            mainApi: 'textgenerationwebui', textCompletionSettings: { type }, TextCompletionService: service,
+        })),
+    ]) {
+        const model = await loadModel({ host });
+        await assert.rejects(model.api.executeFieldDefinitionPrompt('t', 'p', 1280, true, 'm'), { code: 'FIELD_MODEL_UNAVAILABLE' });
+        assert.equal(model.rawCalls.length, 0);
+        assert.equal(await model.api.executeFieldDefinitionPrompt('t', 'p', 1280, true, ' '), '{}');
+        assert.equal(model.window.RPGBridge.isQuietUpdating, false);
+    }
 });

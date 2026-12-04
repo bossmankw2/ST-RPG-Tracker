@@ -20,16 +20,17 @@ async function setup() {
     const state = {
         context: { chatId: 'chat-a', characterId: 1, groupId: null, chat: [{ mes: 'PRIVATE_CHAT_SENTINEL' }] },
         bridge: { latestSettings: { enabled: true }, currentTrackerData: { privateData: 'PRIVATE_TRACKER_SENTINEL' } },
-        generating: false, calls: [], budgets: [], structured: [], output: 'Describe visible physical traits and distinguishing features concisely.',
+        generating: false, calls: [], budgets: [], structured: [], models: [], output: 'Describe visible physical traits and distinguishing features concisely.',
     };
     const api = createFieldDefinitionSuggester({
         getContext: () => state.context,
         getBridge: () => state.bridge,
         isGenerating: () => state.generating,
-        generate: async (prompt, responseLength, structured = false) => {
+        generate: async (prompt, responseLength, structured = false, modelId) => {
             state.calls.push(prompt);
             state.structured.push(structured);
             state.budgets.push(responseLength);
+            state.models.push(modelId);
             return typeof state.output === 'function' ? state.output(prompt) : state.output;
         },
     });
@@ -259,7 +260,7 @@ test('duplicate, missing and invalid rows are retried by key and foreign keys ne
     };
     const result = await api.suggestFieldDefinitions(fields(4), { onProgress: guides => chunks.push(guides) });
     assert.deepEqual(chunks[0], { profile_2: 'Describe Custom 2.' });
-    assert.deepEqual(inputOf(state.calls[1]).map(f => f.key), ['profile_0', 'profile_1']);
+    assert.deepEqual(state.calls.slice(1).map(prompt => inputOf(prompt).name), ['Custom 0', 'Custom 1', 'Custom 3']);
     assert.deepEqual(Object.keys(result).sort(), ['profile_0','profile_1','profile_2','profile_3']);
     assert.equal(result.profile_3, 'Describe Custom 3.');
 });
@@ -288,7 +289,7 @@ test('a permanently incompatible response stops without an unbounded retry loop'
     state.output = '[]';
     await assert.rejects(api.suggestFieldDefinitions(fields(71)), e =>
         e.code === 'INCOMPLETE_FIELD_GUIDES' && /Custom 0.*profile/.test(e.message));
-    assert.equal(state.calls.length, 4, '8, 4, 2, and a final plain guide');
+    assert.equal(state.calls.length, 2, 'one batch and one failed single guide');
     state.output = 'Here are the guides: [{"key":"profile_foreign","guideline":"Other field."}]';
     const seen = [];
     await assert.rejects(api.suggestFieldDefinitions(fields(1), { onProgress: guides => seen.push(guides) }),
@@ -297,31 +298,85 @@ test('a permanently incompatible response stops without an unbounded retry loop'
     assert.equal(api.isFieldDefinitionSuggesting(), false);
 });
 
-test('recovery requests are capped and a retry can resume from only unread fields after an outage', async () => {
+test('a plain-text-only model can finish 71 fields in one click with the single Suggest prompt and output budget', async () => {
+    const { buildFieldDefinitionPrompt } = await loaded;
     const { api, state } = await setup();
     const selection = fields(71);
-    const checkpoints = {};
-    const save = guides => Object.assign(checkpoints, guides);
-    state.output = prompt => Array.isArray(inputOf(prompt)) ? '[]' : 'Recovered individually.';
-    await assert.rejects(api.suggestFieldDefinitions(selection, { onProgress: save }), { code: 'INCOMPLETE_FIELD_GUIDES' });
-    assert.equal(state.calls.length, 5, '1 initial batch and at most 4 recovery calls');
-    assert.deepEqual(Object.keys(checkpoints), ['profile_0', 'profile_1']);
-
-    const remaining = () => selection.filter(f => !Object.hasOwn(checkpoints, `profile_${f.id}`));
-    state.calls.length = 0;
     state.output = prompt => {
-        if (state.calls.length === 3) throw new Error('Quota exceeded');
-        return JSON.stringify(rowsFor(prompt));
+        const target = inputOf(prompt);
+        if (Array.isArray(target)) return 'Here are my suggestions for the fields listed above.';
+        return `Describe ${target.name}.`;
     };
-    await assert.rejects(api.suggestFieldDefinitions(remaining(), { onProgress: save }), /Quota exceeded/);
-    assert.equal(Object.keys(checkpoints).length, 18);
-    assert.equal(state.calls.length, 3);
-    const alreadyDone = new Set(Object.keys(checkpoints));
-    state.calls.length = 0;
-    state.output = prompt => JSON.stringify(rowsFor(prompt));
-    await api.suggestFieldDefinitions(remaining(), { onProgress: save });
-    assert.equal(Object.keys(checkpoints).length, 71);
-    assert(state.calls.every(prompt => inputOf(prompt).every(f => !alreadyDone.has(f.key))));
+    let fallbackCount = 0;
+    const chunks = [];
+    const result = await api.suggestFieldDefinitions(selection, {
+        onIndividualFallback: () => fallbackCount++,
+        onProgress: entries => chunks.push(entries),
+    });
+    assert.equal(fallbackCount, 1);
+    assert.equal(chunks.length, 71);
+    assert.deepEqual(result, Object.assign({}, ...chunks));
+    assert.deepEqual(state.calls.slice(1), selection.map(buildFieldDefinitionPrompt));
+    assert(state.budgets.slice(1).every(budget => budget === undefined));
+    assert(state.structured.slice(1).every(structured => !structured));
+    for (const f of selection) assert.equal(result[`profile_${f.id}`], `Describe ${f.name}.`);
+});
+
+test('interrupted plain-text fallback keeps confirmed guides and resumes without probing batches again', async () => {
+    const { api, state } = await setup();
+    const selection = fields(9);
+    const checkpoints = {};
+    let individual = false;
+    const options = () => ({
+        individual,
+        modelId: 'selected-model',
+        onIndividualFallback: () => {
+            assert.equal(individual, false);
+            individual = true;
+        },
+        onProgress: entries => Object.assign(checkpoints, entries),
+    });
+    state.output = prompt => {
+        if (Array.isArray(inputOf(prompt))) return '[]';
+        if (state.calls.length === 4) throw new Error('HTTP 429');
+        return `Describe ${inputOf(prompt).name}.`;
+    };
+    await assert.rejects(api.suggestFieldDefinitions(selection, options()), /HTTP 429/);
+    assert.equal(individual, true);
+    assert.equal(state.calls.length, 4);
+    assert.deepEqual(Object.keys(checkpoints), ['profile_0', 'profile_1']);
+    const rest = selection.slice(2);
+    await api.suggestFieldDefinitions(rest, options());
+    assert.deepEqual(state.calls.slice(4).map(prompt => inputOf(prompt).name), rest.map(item => item.name));
+    assert(state.models.every(id => id === 'selected-model'));
+    assert.equal(Object.keys(checkpoints).length, 9);
+});
+
+test('single Suggest passes its selected model and drops a late result after a provider change', async () => {
+    const { api, state } = await setup();
+    state.context.mainApi = 'openai';
+    state.context.chatCompletionSettings = { chat_completion_source: 'custom', custom_url: 'https://first.test' };
+    const wait = deferred();
+    state.output = () => wait.promise;
+    const pending = api.suggestFieldDefinition(field, { modelId: 'guide-model' });
+    assert.deepEqual(state.models, ['guide-model']);
+    state.context.chatCompletionSettings.custom_url = 'https://second.test';
+    wait.resolve('An old suggestion.');
+    await assert.rejects(pending, { code: 'FIELD_MODEL_UNAVAILABLE' });
+    state.output = 'Track this value.';
+    assert.equal(await api.suggestFieldDefinition(field), state.output);
+    assert.deepEqual(state.models, ['guide-model', undefined]);
+});
+
+test('a partial result in each batch recovers just that field and keeps batching for the rest', async () => {
+    const { api, state } = await setup();
+    state.output = prompt => Array.isArray(inputOf(prompt)) ? JSON.stringify(rowsFor(prompt).slice(0, -1)) : 'Fill this guide.';
+    const result = await api.suggestFieldDefinitions(fields(71), {
+        onIndividualFallback: () => assert.fail('partially usable batches should keep batching'),
+    });
+    assert.equal(Object.keys(result).length, 71);
+    assert.equal(state.calls.filter(prompt => Array.isArray(inputOf(prompt))).length, 9);
+    assert.equal(state.calls.length, 18);
 });
 
 test('stale recovery response cannot publish progress or start another request', async () => {
@@ -338,7 +393,7 @@ test('stale recovery response cannot publish progress or start another request',
     const pending = api.suggestFieldDefinitions(fields(4), { isCurrent: () => current, onProgress: guides => chunks.push(guides) });
     await started.promise;
     current = false;
-    waiting.resolve(JSON.stringify(rowsFor(state.calls.at(-1))));
+    waiting.resolve('This guide arrived too late.');
     await assert.rejects(pending, /draft changed/);
     assert.equal(state.calls.length, 2);
     assert.deepEqual(chunks, [{ profile_0: 'Describe Custom 0.' }]);

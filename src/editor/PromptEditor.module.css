@@ -216,8 +216,27 @@
   gap: 6px;
 }
 
+.modelPicker,
+.modelPicker label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.modelPicker small {
+  color: var(--rpg-text);
+  opacity: 0.75;
+}
+
 .bulkSuggestions select {
   flex: 1 1 170px;
+}
+
+.modelPicker select,
+.modelPicker input,
+.bulkSuggestions select {
   min-width: 0;
   min-height: 32px;
   margin: 0;

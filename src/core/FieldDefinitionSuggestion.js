@@ -48,6 +48,7 @@ export function normalizeFieldDefinitionSuggestion(output) {
     const quotes = new Map([['"', '"'], ["'", "'"], ['“', '”'], ['‘', '’']]);
     if (text.length > 1 && quotes.get(text[0]) === text.at(-1)) text = text.slice(1, -1).trim();
     if (!text || /```|<\/?[a-z][^>]*>|<!--/i.test(text) || /^[\[{]/.test(text)
+        || /[{[]\s*["{[]/.test(text)
         || /^(?:\s*[-*#]\s|\s*\d+[.)]\s)/m.test(text)) {
         throw new Error('The AI did not return a plain-text field guideline. Please try again.');
     }
@@ -59,7 +60,6 @@ export function normalizeFieldDefinitionSuggestion(output) {
 }
 
 const batchSize = 8;
-const maxRecoveryRequests = 4;
 
 function bulkMetadata(fields) {
     if (!Array.isArray(fields)) throw new Error('Choose a list of fields for Suggest All.');
@@ -146,16 +146,25 @@ function readBatch(output, batch) {
 }
 
 function incomplete(field, reason) {
-    const error = new Error(`${reason} The next field is "${field.name}" (${field.category}). Try again, or use Suggest on that field.`);
+    const error = new Error(`Could not suggest a guide for "${field.name}" (${field.category}). ${reason}`);
     error.code = 'INCOMPLETE_FIELD_GUIDES';
     return error;
+}
+
+function modelConnection(context) {
+    if (context?.mainApi === 'openai') {
+        const settings = context.chatCompletionSettings;
+        return JSON.stringify([context.mainApi, settings?.chat_completion_source, settings?.custom_url, settings?.reverse_proxy]);
+    }
+    const type = context?.textCompletionSettings?.type;
+    return JSON.stringify([context?.mainApi, type, type && context.getTextGenServer?.(type)]);
 }
 
 // Both actions share the same busy flag, including the gaps between batch requests.
 export function createFieldDefinitionSuggester({ getContext, getBridge, isGenerating = () => false, generate }) {
     let busy = false;
 
-    async function run(work, isCurrent) {
+    async function run(work, isCurrent, modelId) {
         const bridge = getBridge();
         if (busy || isGenerating() || bridge?.isQuietUpdating || bridge?.isMessageScanBusy?.()) {
             throw new Error('Wait for the current generation or tracker update to finish before requesting a suggestion.');
@@ -164,6 +173,7 @@ export function createFieldDefinitionSuggester({ getContext, getBridge, isGenera
         const context = getContext();
         const chatKey = getChatKey(context);
         const chat = context?.chat;
+        const connection = modelId ? modelConnection(context) : null;
         const assertCurrent = () => {
             const current = getContext();
             if (getChatKey(current) !== chatKey || current?.chat !== chat
@@ -171,6 +181,11 @@ export function createFieldDefinitionSuggester({ getContext, getBridge, isGenera
                 throw new Error('The chat changed or RPG Tracker was disabled. Open the field again to request a new suggestion.');
             }
             if (isCurrent && !isCurrent()) throw new Error('The field definitions draft changed. Request new suggestions.');
+            if (connection !== null && modelConnection(current) !== connection) {
+                const error = new Error('The AI connection changed. Choose a suggestion model for the active connection and try again.');
+                error.code = 'FIELD_MODEL_UNAVAILABLE';
+                throw error;
+            }
         };
         busy = true;
         try {
@@ -180,68 +195,60 @@ export function createFieldDefinitionSuggester({ getContext, getBridge, isGenera
         }
     }
 
-    function suggestFieldDefinition(field) {
-        return run(async assertCurrent => {
-            const output = await generate(buildFieldDefinitionPrompt(field));
-            assertCurrent();
-            return normalizeFieldDefinitionSuggestion(output);
-        });
+    async function requestSingle(metadata, assertCurrent, modelId) {
+        assertCurrent();
+        // Keep the host's configured output budget, including reasoning tokens.
+        const output = await generate(singlePrompt(metadata), undefined, false, modelId);
+        assertCurrent();
+        return output;
     }
 
-    function suggestFieldDefinitions(fields, { isCurrent, onProgress } = {}) {
+    function suggestFieldDefinition(field, { modelId } = {}) {
+        return run(async assertCurrent =>
+            normalizeFieldDefinitionSuggestion(await requestSingle(fieldMetadata(field), assertCurrent, modelId)), undefined, modelId);
+    }
+
+    function suggestFieldDefinitions(fields, { isCurrent, onProgress, individual = false, onIndividualFallback, modelId } = {}) {
         return run(async assertCurrent => {
             const metadata = bulkMetadata(fields);
             const results = {};
-            let retries = 0;
+            let useBatches = !individual;
+            const publish = accepted => {
+                Object.assign(results, accepted);
+                onProgress?.(accepted);
+            };
 
-            async function request(batch, recovery = false) {
-                assertCurrent();
-                if (recovery && ++retries > maxRecoveryRequests) {
-                    throw incomplete(batch[0], 'Some fields still need valid AI guidelines.');
-                }
-
-                let accepted;
-                if (recovery && batch.length === 1) {
-                    // With just one target, the normal plain-text Suggest format
-                    // avoids asking the model to reproduce a JSON key again.
-                    const { key, ...field } = batch[0];
-                    const output = await generate(singlePrompt(field), 384);
+            for (let start = 0; start < metadata.length; start += batchSize) {
+                const batch = metadata.slice(start, start + batchSize);
+                let missing = batch;
+                if (useBatches && batch.length > 1) {
                     assertCurrent();
+                    const output = await generate(batchPrompt(batch), 256 + 128 * batch.length, true, modelId);
+                    assertCurrent();
+                    const accepted = readBatch(output, batch);
+                    missing = batch.filter(field => !Object.hasOwn(accepted, field.key));
+                    // If the model cannot return keyed guides, finish this run using Suggest.
+                    if (missing.length === batch.length) {
+                        useBatches = false;
+                        onIndividualFallback?.();
+                    } else {
+                        publish(accepted);
+                    }
+                }
+                for (const { key, ...field } of missing) {
+                    const output = await requestSingle(field, assertCurrent, modelId);
                     let guideline;
                     try {
                         guideline = normalizeFieldDefinitionSuggestion(output);
-                    } catch {
-                        throw incomplete(field, 'The AI did not return a valid guideline for this field.');
+                    } catch (error) {
+                        throw incomplete(field, error.message);
                     }
-                    // A preamble before an echoed JSON response is still structured
-                    // output and may refer to another field.
-                    if (/[{[]\s*["{[]/.test(guideline)) {
-                        throw incomplete(field, 'The AI returned structured data for an individual guideline.');
-                    }
-                    accepted = { [key]: guideline };
-                } else {
-                    const output = await generate(batchPrompt(batch), 256 + 128 * batch.length, true);
-                    assertCurrent();
-                    accepted = readBatch(output, batch);
+                    publish({ [key]: guideline });
                 }
-
-                const missing = batch.filter(field => !Object.hasOwn(accepted, field.key));
-                if (Object.keys(accepted).length) {
-                    Object.assign(results, accepted);
-                    onProgress?.(accepted);
-                }
-                const size = Math.ceil(batch.length / 2);
-                for (let i = 0; i < missing.length; i += size) {
-                    await request(missing.slice(i, i + size), true);
-                }
-            }
-
-            for (let start = 0; start < metadata.length; start += batchSize) {
-                await request(metadata.slice(start, start + batchSize));
             }
             assertCurrent();
             return results;
-        }, isCurrent);
+        }, isCurrent, modelId);
     }
 
     return { suggestFieldDefinition, suggestFieldDefinitions, isFieldDefinitionSuggesting: () => busy };

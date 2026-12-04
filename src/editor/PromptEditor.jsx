@@ -21,13 +21,31 @@ import { ToggleSwitch, AccordionArrow, AutoGrowingTextArea } from '../utils';
 import { StatusSpecConfig } from './StatusSpecsTab';
 import { RelationMetricConfig } from './RelationsTab';
 import DefinitionPresetControls from './DefinitionPresetControls';
+import SuggestionModelPicker from './SuggestionModelPicker';
 
 import { getCurrentTurnKey } from '../core/JSONTracker_Timeline.js';
 
 const guideKey = field => `${field.category}_${field.id}`;
 
+function suggestionFailureMessage(error) {
+  if (error?.code === 'INCOMPLETE_FIELD_GUIDES' || error?.code === 'FIELD_MODEL_UNAVAILABLE') return error.message;
+  // ST text completions can reject with the response body instead of an Error.
+  const message = [error, error?.message, error?.status, error?.code, error?.error,
+    error?.error?.message, error?.error?.code, error?.error?.type, error?.statusText]
+    .filter(value => typeof value === 'string' || typeof value === 'number').join(' ');
+  if (/^Wait for the current generation|another tracker update is already running/i.test(message)) return 'Wait for the current generation or tracker update to finish.';
+  if (/enable RPG Tracker/i.test(message)) return 'Enable RPG Tracker to generate guides.';
+  if (/does not provide the raw generation API/i.test(message)) return 'This SillyTavern version does not provide the raw generation API.';
+  if (/429|rate[ _-]?limit|quota|too many requests/i.test(message)) return 'The AI provider hit a rate or quota limit. Check the limit before retrying.';
+  if (/401|403|unauthori[sz]ed|invalid api key/i.test(message)) return 'The AI provider denied this request. Check the active connection in SillyTavern.';
+  if (/network|failed to fetch|fetch failed|timed? ?out|connection reset/i.test(message)) return 'The AI connection was interrupted. Check the connection and retry.';
+  if (/no message generated|empty response/i.test(message)) return 'The AI returned no guide text. Check the model and its response length.';
+  if (/aborted|cancelled|canceled/i.test(message)) return 'Generation stopped.';
+  return 'The AI request failed. Check the active connection and the provider error in SillyTavern.';
+}
+
 export default function PromptEditor({ onClose }) {
-  const { trackerData, updateTrackerData } = useRPG();
+  const { trackerData, updateTrackerData, settings, updateSettings } = useRPG();
   const [activeTab, setActiveTab] = useState('system');
 
   const [localMergedHeader, setLocalMergedHeader] = useState('');
@@ -68,6 +86,23 @@ export default function PromptEditor({ onClose }) {
   const [localWorldSchema, setLocalWorldSchema] = useState({});
 
   const [suggestionScope, setSuggestionScope] = useState('empty');
+  const [modelInfo, setModelInfo] = useState(null);
+  const refreshModels = () => setModelInfo(window.RPGBridge?.getAvailableModels?.() ?? null);
+  useEffect(() => {
+    if (activeTab !== 'definitions') return;
+    refreshModels();
+    const context = window.SillyTavern?.getContext?.();
+    const events = [context?.eventTypes?.ONLINE_STATUS_CHANGED, context?.eventTypes?.CONNECTION_PROFILE_LOADED,
+      context?.eventTypes?.CHATCOMPLETION_SOURCE_CHANGED].filter(Boolean);
+    for (const event of events) context.eventSource?.on(event, refreshModels);
+    return () => { for (const event of events) context.eventSource?.removeListener(event, refreshModels); };
+  }, [activeTab]);
+
+  const modelPreference = modelInfo?.canSelectFieldModel ? settings.fieldSuggestionModels?.[modelInfo.connectionKey] || '' : '';
+  const changeModel = value => {
+    if (!modelInfo?.canSelectFieldModel) return;
+    updateSettings({ fieldSuggestionModels: { ...settings.fieldSuggestionModels, [modelInfo.connectionKey]: value } });
+  };
   const [suggestingKey, setSuggestingKey] = useState(null);
   const [suggestionFeedback, setSuggestionFeedback] = useState('');
   const definitionsRef = useRef(localDefObj);
@@ -177,8 +212,15 @@ export default function PromptEditor({ onClose }) {
     const key = bulk ? 'all' : guideKey(field);
     const draft = resume ? bulkCheckpoint.current.draft : captureDefinitionDraft();
     const priorEdit = definitionEditsRef.current[key] || 0;
+    const modelId = modelPreference.trim();
     const checkpoint = resume ? bulkCheckpoint.current : { draft, scope: suggestionScope, accepted: {} };
-    if (bulk) bulkCheckpoint.current = checkpoint;
+    if (bulk) {
+      // A new model can try batches even when the previous one needed individual prompts.
+      if (checkpoint.modelId !== modelId || checkpoint.connection !== modelInfo?.connectionKey) checkpoint.individual = false;
+      checkpoint.modelId = modelId;
+      checkpoint.connection = modelInfo?.connectionKey;
+      bulkCheckpoint.current = checkpoint;
+    }
 
     const isCurrent = () => {
       if (!mountedRef.current || suggestionRef.current !== draft) return false;
@@ -186,25 +228,33 @@ export default function PromptEditor({ onClose }) {
       return isDefinitionSourceCurrent(draft) && (definitionEditsRef.current[key] || 0) === priorEdit;
     };
     const progressText = () => `${Object.keys(checkpoint.accepted).length} of ${fields.length} guides ready`;
+    const workingText = () => checkpoint.individual
+      ? `${progressText()}. Requesting one field at a time…`
+      : `${progressText()}…`;
+    const onIndividualFallback = () => {
+      if (!isCurrent()) return;
+      checkpoint.individual = true;
+      setSuggestionFeedback(workingText());
+    };
     const onProgress = accepted => {
       if (!isCurrent()) return;
       Object.assign(checkpoint.accepted, accepted);
-      setSuggestionFeedback(`${progressText()}…`);
+      setSuggestionFeedback(workingText());
     };
 
     suggestionRef.current = draft;
     setSuggestingKey(key);
-    setSuggestionFeedback(bulk ? `${progressText()}…` : `Suggesting a short guide for ${field.name}…`);
+    setSuggestionFeedback(bulk ? workingText() : `Suggesting a short guide for ${field.name}…`);
     try {
       if (bulk) {
         const missing = fields.filter(item => !Object.hasOwn(checkpoint.accepted, guideKey(item)));
-        const result = await suggest(missing, { isCurrent, onProgress });
+        const result = await suggest(missing, { modelId, isCurrent, onProgress, individual: checkpoint.individual, onIndividualFallback });
         if (!isCurrent()) throw new Error('Draft changed');
         // The returned map also supports older services without progress notifications.
         replaceDefinitions({ ...draft.definitions, ...checkpoint.accepted, ...result });
         setSuggestionFeedback(`Suggested ${fields.length} field guides. Edit them as needed, then Save Changes.`);
       } else {
-        const result = await suggest(field);
+        const result = await suggest(field, { modelId });
         if (!isCurrent()) throw new Error('Draft changed');
         handleDefinitionChange(key, result);
         setSuggestionFeedback(`Suggested guide for ${field.name}. Edit it as needed, then Save Changes.`);
@@ -214,8 +264,7 @@ export default function PromptEditor({ onClose }) {
       if (!isCurrent()) {
         setSuggestionFeedback('Suggestion discarded because the field or draft changed. Your edits were kept.');
       } else if (bulk) {
-        const reason = error?.code === 'INCOMPLETE_FIELD_GUIDES' ? error.message : 'The AI request did not finish.';
-        setSuggestionFeedback(`${reason} ${progressText()}. Retry remaining to continue in this editor.`);
+        setSuggestionFeedback(`${suggestionFailureMessage(error)} ${progressText()}. Use Retry remaining to continue.`);
       } else {
         setSuggestionFeedback(error?.message || 'Could not suggest a guide. Please try again.');
       }
@@ -225,6 +274,14 @@ export default function PromptEditor({ onClose }) {
         if (mountedRef.current) setSuggestingKey(null);
       }
     }
+  };
+
+  const useReadyGuides = () => {
+    const checkpoint = bulkCheckpoint.current;
+    if (suggestionRef.current || !checkpointIsCurrent(checkpoint)) return;
+    const count = Object.keys(checkpoint.accepted).length;
+    replaceDefinitions({ ...checkpoint.draft.definitions, ...checkpoint.accepted });
+    setSuggestionFeedback(`Added ${count} ready ${count === 1 ? 'guide' : 'guides'} to this draft. Review and Save Changes.`);
   };
 
   const renderDefinitionGuide = (category, item) => {
@@ -349,7 +406,8 @@ export default function PromptEditor({ onClose }) {
   const emptyFields = suggestionFields.filter(field => !field.definition.trim());
   const bulkFields = suggestionScope === 'all' ? suggestionFields : emptyFields;
   const canResume = !suggestingKey && checkpointIsCurrent(bulkCheckpoint.current);
-  const remainingCount = canResume ? bulkFields.length - Object.keys(bulkCheckpoint.current.accepted).length : 0;
+  const readyCount = canResume ? Object.keys(bulkCheckpoint.current.accepted).length : 0;
+  const remainingCount = bulkFields.length - readyCount;
 
   useEffect(() => {
     setLocalMergedHeader(trackerData.systemPromptHeader_merged ?? DEFAULT_PROMPT_HEADER_MERGED);
@@ -1111,10 +1169,19 @@ export default function PromptEditor({ onClose }) {
               </div>
 
               <div style={{ fontSize: '11px', opacity: 0.7, margin: 0, color: 'var(--rpg-text)', lineHeight: '1.4' }}>
-                <div>Edit AI suggestions before saving. Large selections use multiple AI requests.</div>
+                <div>Review AI suggestions before saving. If the model can’t return a batch, Suggest All requests one field at a time.</div>
                 <div>※ Turn on 'Global' switch only when you want to overwrite styles and types to all characters.</div>
               </div>
 
+              <SuggestionModelPicker
+                key={modelInfo?.connectionKey}
+                info={modelInfo}
+                value={modelPreference}
+                trackerModel={settings.useCustomModel ? settings.customModel : ''}
+                disabled={Boolean(suggestingKey)}
+                onRefresh={refreshModels}
+                onChange={changeModel}
+              />
               <div className={styles.bulkSuggestions}>
                 <select
                   aria-label="Suggest All scope"
@@ -1140,6 +1207,13 @@ export default function PromptEditor({ onClose }) {
                 </button>
               </div>
               <div className={styles.suggestionFeedback} role="status" aria-live="polite" aria-atomic="true">{suggestionFeedback}</div>
+              {readyCount > 0 && (
+                <div>
+                  <button type="button" className="rpg-btn-sm" onClick={useReadyGuides}>
+                    Use {readyCount} ready {readyCount === 1 ? 'guide' : 'guides'}
+                  </button>
+                </div>
+              )}
 
               <DefinitionPresetControls
                 availableKeys={suggestionFields.map(field => `${field.category}_${field.id}`)}

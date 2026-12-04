@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS = {
   characterSyncs: {},
   useCustomModel: false,
   customModel: '',
+  fieldSuggestionModels: {},
   customColors: {
     bg: '#1a1a2e',
     accent: '#4a7ba7',

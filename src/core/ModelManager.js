@@ -1,7 +1,9 @@
 import { getContext, extension_settings } from "../../../../../extensions.js";
-import { generateQuietPrompt, setExtensionPrompt, extension_prompt_types, extension_prompt_roles } from "../../../../../../script.js";
+import * as hostScript from "../../../../../../script.js";
 import { buildDefinitionPromptWrapper, buildCleanStatusPrompt, buildStaticDefinitionsPrompt, buildAddonSection } from "./ActivePrompt.js";
 import { DEFAULT_PROMPT_HEADER_MERGED, DEFAULT_PROMPT_FOOTER_MERGED, DEFAULT_READONLY_CONTEXT_HEADER } from "./PromptSchema.js";
+
+const { generateQuietPrompt, setExtensionPrompt, extension_prompt_types, extension_prompt_roles } = hostScript;
 
 /**
  * Restores extension prompt configuration based on active update mode.
@@ -62,21 +64,64 @@ export async function executeMessageScanPrompt(extensionName, prompt) {
 }
 
 /** Suggest editable field guidance without adding chat history or saving tracker data. */
-export async function executeFieldDefinitionPrompt(extensionName, prompt, responseLength, structured = false) {
-    return executeRawTrackerPrompt(extensionName, prompt, responseLength, structured);
+export async function executeFieldDefinitionPrompt(extensionName, prompt, responseLength, structured = false, modelId) {
+    const selectedModel = typeof modelId === 'string' ? modelId.trim() : '';
+    return executeRawTrackerPrompt(extensionName, prompt, responseLength, structured, selectedModel);
 }
 
-async function executeRawTrackerPrompt(extensionName, prompt, responseLength, structured = false) {
+export function canSelectFieldDefinitionModel(context) {
+    let service;
+    if (context?.mainApi === 'openai' && context.chatCompletionSettings?.chat_completion_source !== 'azure_openai') {
+        service = context.ChatCompletionService;
+    } else if (context?.mainApi === 'textgenerationwebui'
+        && !['koboldcpp', 'huggingface'].includes(context.textCompletionSettings?.type)
+        && typeof hostScript.createRawPrompt === 'function' && typeof hostScript.getMaxResponseTokens === 'function') {
+        service = context.TextCompletionService;
+    }
+    return typeof service?.presetToGeneratePayload === 'function' && typeof service?.sendRequest === 'function';
+}
+
+async function requestFieldModel(context, prompt, model, responseLength) {
+    if (!canSelectFieldDefinitionModel(context)) {
+        const error = new Error('The active SillyTavern connection cannot select a model per request. Choose the default suggestion model.');
+        error.code = 'FIELD_MODEL_UNAVAILABLE';
+        throw error;
+    }
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    const stopEvent = context.eventTypes?.GENERATION_STOPPED;
+    if (stopEvent) context.eventSource.on(stopEvent, stop);
+    try {
+        // Build a fresh payload with the active connection and chosen model so ST can
+        // apply that model's token and sampling parameters without changing settings.
+        const chatCompletion = context.mainApi === 'openai';
+        const service = chatCompletion ? context.ChatCompletionService : context.TextCompletionService;
+        const preset = chatCompletion
+            ? (responseLength ? { openai_max_tokens: responseLength } : {})
+            : { genamt: responseLength ?? hostScript.getMaxResponseTokens() };
+        const request = chatCompletion
+            ? { model, messages: [{ role: 'user', content: prompt }] }
+            : { model, prompt: hostScript.createRawPrompt(prompt, context.mainApi, false, false, '', '') };
+        const payload = await service.presetToGeneratePayload(preset, {}, request);
+        const response = await service.sendRequest(payload, true, controller.signal);
+        return response.content;
+    } finally {
+        if (stopEvent) context.eventSource.removeListener(stopEvent, stop);
+    }
+}
+
+async function executeRawTrackerPrompt(extensionName, prompt, responseLength, structured = false, selectedModel = '') {
     const context = getContext();
     const useRawData = structured && typeof context?.generateRawData === 'function'
         && typeof context.extractMessageFromData === 'function';
-    if (!useRawData && typeof context?.generateRaw !== 'function') {
+    if (!selectedModel && !useRawData && typeof context?.generateRaw !== 'function') {
         throw new Error('This SillyTavern version does not provide the raw generation API.');
     }
     if (globalThis.rpgTracker_isQuietUpdating || window.RPGBridge?.isQuietUpdating) {
         throw new Error('Another tracker update is already running. Please wait for it to finish.');
     }
     return executeWithModelOverride(extensionName, null, async () => {
+        if (selectedModel) return requestFieldModel(context, prompt, selectedModel, responseLength);
         if (useRawData) {
             // Chat display regexes and stop-string trimming can remove JSON delimiters.
             const api = context.mainApi;
@@ -84,10 +129,10 @@ async function executeRawTrackerPrompt(extensionName, prompt, responseLength, st
             return context.extractMessageFromData(data, api);
         }
         return context.generateRaw({ prompt, trimNames: false, responseLength });
-    }, false, false);
+    }, false, false, !selectedModel);
 }
 
-async function executeWithModelOverride(extensionName, customModel, generate, clearExtensionPrompt, restorePrompt) {
+async function executeWithModelOverride(extensionName, customModel, generate, clearExtensionPrompt, restorePrompt, useTrackerModel = true) {
     const wasQuietUpdating = globalThis.rpgTracker_isQuietUpdating;
     const wasBridgeUpdating = window.RPGBridge?.isQuietUpdating;
     globalThis.rpgTracker_isQuietUpdating = true;
@@ -101,7 +146,7 @@ async function executeWithModelOverride(extensionName, customModel, generate, cl
         ? customModel.trim()
         : (settings.useCustomModel && settings.customModel ? settings.customModel.trim() : null);
 
-    const shouldUseCustom = settings.useCustomModel && !!targetModelName;
+    const shouldUseCustom = useTrackerModel && settings.useCustomModel && !!targetModelName;
 
     if (clearExtensionPrompt) {
         if (extension_settings.extension_prompts) {
@@ -120,7 +165,7 @@ async function executeWithModelOverride(extensionName, customModel, generate, cl
     const originalFetch = window.fetch;
     const originalAjax = (typeof $ !== 'undefined' && $.ajax) ? $.ajax : null;
 
-    if (shouldUseCustom && targetModelName) {
+    if (shouldUseCustom) {
         window.fetch = async function (...args) {
             try {
                 let [resource, config] = args;
@@ -164,9 +209,9 @@ async function executeWithModelOverride(extensionName, customModel, generate, cl
     try {
         return await generate();
     } finally {
-        window.fetch = originalFetch;
-        if (originalAjax) {
-            $.ajax = originalAjax;
+        if (shouldUseCustom) {
+            window.fetch = originalFetch;
+            if (originalAjax) $.ajax = originalAjax;
         }
 
         globalThis.rpgTracker_isQuietUpdating = wasQuietUpdating ?? false;
@@ -181,100 +226,42 @@ async function executeWithModelOverride(extensionName, customModel, generate, cl
  * Scans SillyTavern UI elements to retrieve available API models.
  */
 export function getAvailableModels() {
-    try {
-        const context = getContext();
-        const mainApi = ($('#main_api').val() || window.main_api || context?.main_api || '').toLowerCase();
-
-        let activeSource = '';
-        let $container = null;
-
-        if (mainApi === 'openai') {
-            activeSource = ($('#chat_completion_source').val() || '').toLowerCase();
-            $container = activeSource
-                ? $(`#openai_api [data-source="${activeSource}"], #openai_api #${activeSource}_form`).first()
-                : $('#openai_api');
-        } else if (mainApi === 'textgenerationwebui') {
-            activeSource = ($('#textgen_type').val() || '').toLowerCase();
-            $container = activeSource
-                ? $(`#textgenerationwebui_api [data-tg-type="${activeSource}"]`).first()
-                : $('#textgenerationwebui_api');
-        } else if (mainApi === 'novel') {
-            $container = $('#novel_api');
-        } else if (mainApi === 'koboldhorde') {
-            $container = $('#kobold_horde');
-        } else if (mainApi === 'kobold') {
-            $container = $('#kobold_api');
+    const context = getContext();
+    const mainApi = context?.mainApi || document.getElementById('main_api')?.value || '';
+    const chatCompletion = mainApi === 'openai';
+    const textCompletion = mainApi === 'textgenerationwebui';
+    let source = '';
+    if (chatCompletion) source = context?.chatCompletionSettings?.chat_completion_source || document.getElementById('chat_completion_source')?.value || '';
+    if (textCompletion) source = context?.textCompletionSettings?.type || document.getElementById('textgen_type')?.value || '';
+    const container = document.getElementById(mainApi === 'koboldhorde' ? 'kobold_horde' : `${mainApi}_api`);
+    const models = new Map();
+    let currentModel = '';
+    const sourceAttribute = chatCompletion ? 'data-source' : 'data-tg-type';
+    const controls = container?.querySelectorAll('select[id*="model"], input[id*="model"]') || [];
+    for (const control of controls) {
+        if (chatCompletion || textCompletion) {
+            const owner = control.closest(`[${sourceAttribute}]`);
+            const sources = owner?.getAttribute(sourceAttribute)?.split(',').map(value => value.trim());
+            if (!source || !(sources?.includes(source) || control.closest('form')?.id === `${source}_form`)) continue;
         }
-
-        if (!$container || $container.length === 0) {
-            $container = $('#top-settings-holder');
+        if (/auth|key|proxy|preset|sort|region|provider|quantization|format|type|strategy|middleout|resolution|aspect_ratio/i.test(control.id)) continue;
+        if (control.tagName === 'INPUT' && !['text', 'search'].includes(control.type)) continue;
+        const value = control.value.trim();
+        if (!currentModel && value) currentModel = value;
+        const options = control.options || control.list?.options || [];
+        for (const option of options) {
+            const id = option.value.trim();
+            if (!id || option.disabled || /connect to|click 'connect'|not loaded|express mode|full version/i.test(id)) continue;
+            models.set(id, option.label?.trim() || id);
         }
-
-        const modelMap = new Map();
-        let currentModel = '';
-
-        const $selects = $container.find('select').filter(function () {
-            const id = (this.id || '').toLowerCase();
-            if (!id.includes('model')) return false;
-            const blacklist = ['auth', 'proxy', 'preset', 'sort', 'region', 'provider', 'quantization', 'format', 'type', 'strategy', 'middleout', 'resolution', 'aspect_ratio'];
-            return !blacklist.some(keyword => id.includes(keyword));
-        });
-
-        $selects.each(function () {
-            const val = $(this).val();
-            if (val && typeof val === 'string' && !currentModel) {
-                currentModel = val.trim();
-            }
-
-            $(this).find('option').each(function () {
-                const optVal = ($(this).val() || $(this).text() || '').trim();
-                const optLabel = ($(this).text() || optVal).trim();
-                const lowerVal = optVal.toLowerCase();
-
-                if (optVal &&
-                    !lowerVal.includes('connect to') &&
-                    !lowerVal.includes('click \'connect\'') &&
-                    !lowerVal.includes('not loaded') &&
-                    !lowerVal.includes('express mode') &&
-                    !lowerVal.includes('full version')) {
-                    if (!modelMap.has(optVal)) {
-                        modelMap.set(optVal, optLabel || optVal);
-                    }
-                }
-            });
-        });
-
-        if (modelMap.size === 0) {
-            const $inputs = $container.find('input[list], input[id*="model"]').filter(function () {
-                const id = (this.id || '').toLowerCase();
-                return !id.includes('proxy') && !id.includes('key');
-            });
-
-            $inputs.each(function () {
-                const listId = $(this).attr('list');
-                if (listId) {
-                    $(`#${listId} option`).each(function () {
-                        const optVal = ($(this).val() || $(this).text() || '').trim();
-                        if (optVal) modelMap.set(optVal, optVal);
-                    });
-                }
-                const inputVal = $(this).val();
-                if (inputVal && typeof inputVal === 'string' && !currentModel) {
-                    currentModel = inputVal.trim();
-                }
-            });
-        }
-
-        return {
-            api: activeSource || mainApi || 'default',
-            currentModel: currentModel,
-            models: Array.from(modelMap.entries()).map(([value, label]) => ({
-                value,
-                label: label && label !== value ? label : value
-            }))
-        };
-    } catch (e) {
-        console.warn("[RPG Tracker] Failed to extract API models:", e);
-        return { api: 'default', currentModel: '', models: [] };
+        if (value && !models.has(value)) models.set(value, value);
     }
+
+    return {
+        api: source || mainApi || 'default',
+        connectionKey: source ? `${mainApi}/${source}` : mainApi,
+        canSelectFieldModel: canSelectFieldDefinitionModel(context),
+        currentModel,
+        models: Array.from(models, ([value, label]) => ({ value, label })),
+    };
 }

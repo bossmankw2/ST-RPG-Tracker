@@ -115,13 +115,21 @@ limits and existing guide, without chat history or character values. Existing dr
 language is preserved; empty guides default to English. If you edit the field while
 waiting, your edit wins over the late AI result. Errors keep the existing text intact.
 
+Choose **Suggestion model** to use a particular model for field guides. The
+default follows the tracker’s model settings. On supported connections, select
+a model offered by the active provider or enter its model ID. SillyTavern
+remembers the choice for that provider on your account. Connections that serve
+a fixed model use their configured model.
+
 **Suggest All** fills the empty guidelines across all three groups. Choose the
 all-fields option and confirm to regenerate existing guides too. The AI receives
 up to eight fields per request. The progress count shows how many valid guides
-are ready. For an incomplete reply, the tracker can request the missing fields
-in smaller groups or individually. If generation stops, keep the editor open
-and choose **Retry remaining** to continue from that count. Editing a guideline,
-switching scope or chat, or closing the editor starts a fresh run.
+are ready. The tracker requests missing guides individually. If a batch has
+no usable field keys, it switches to one request per remaining field. If
+generation stops, keep the editor open and choose **Retry remaining**. You
+can change the model for the remaining guides or choose **Use ready guides**
+to put the completed portion into the draft now. Editing a guideline, switching
+scope or chat, or closing the editor starts a fresh run.
 
 Once all guides are ready, they appear together in the editable draft. Use
 **Save Changes** for this chat or **Save to Server** for a reusable preset.
@@ -155,6 +163,10 @@ In **Prompt Editor → Field Definitions**, enter a preset name and click
 text, not character values, field styles or system prompts, and does not apply the
 draft to the current chat.
 
+To replace a saved preset, select its name in the dropdown, click **Overwrite
+Preset**, and confirm. The editor saves the current guideline draft under the
+selected name. Choose **New preset** to create a separate entry.
+
 Select a preset and **Load from Server** to review how many matching guides will
 change, overwrite existing text, or be skipped because the field is absent.
 Loading merges exact matching field keys into the editable draft; unrelated guides
@@ -172,6 +184,7 @@ or cloning this extension repository alone does not transfer saved presets.
 
 - Drag the handle beside a character or a Profile/Status field to reorder it. On a keyboard, focus the handle, press Space, move with the arrow keys, and press Space again; Escape cancels the move. Status fields stay within their own group.
 - **Apply to Chat** applies the editor draft. **Cancel** discards the draft. **Save Preset** stores a reusable template without applying it to the current chat.
+- In **Character List → Server presets**, click **Overwrite** beside a saved account preset to replace its characters with the current draft. Clicking the preset name loads it into the editor.
 - Preset contents are stored in your SillyTavern account settings on the server. Another device using the same server and account can load them; use **Refresh** to fetch changes made elsewhere. This is not real-time collaborative editing.
 - Opening Character List migrates available older browser presets to account storage, retaining the browser copies as backups. Open the extension in the original browser **and origin/address** to recover browser-only presets. Missing copies are kept visible; JSON import/export remains available for recovery and moving between servers.
 - Locks remain scoped to the current chat. Swipe/regenerate and AI updates preserve both a locked field and its value. Unlocked fields continue to follow the selected response. Unlocking a field explicitly allows subsequent updates again. Lock choices are stored in chat metadata, independently of individual response snapshots.

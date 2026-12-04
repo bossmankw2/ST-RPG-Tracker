@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.2 — 2026-12-04
+
+- Fix **Suggest All** stopping every few guides when a model returns prose for batch requests. Keep valid keyed results and use individual **Suggest** requests for missing guides. If the model returns no usable keys, finish the run one field at a time.
+- Choose a **Suggestion model** in Field Definitions for single guides, bulk generation and retries. The default follows the tracker configuration. Switching models for a retry keeps completed guides.
+- After an interruption, **Retry remaining** continues from the last completed guide. **Use ready guides** puts the completed portion into the editable draft immediately.
+- Overwrite a selected server preset using the current draft in **Field Definitions** or **Character List**. Confirm the target by name. Loading a preset remains a separate action.
+
 ## 1.5.1 — 2026-11-30
 
 - Recover valid field guides from partial and wrapped AI replies using exact field keys. Request missing guides in smaller groups with a limited number of automatic retries.
