@@ -145,19 +145,26 @@ function readBatch(output, batch) {
     return accepted;
 }
 
-function incomplete(field, reason) {
+function incomplete(field, reason, code = 'INCOMPLETE_FIELD_GUIDES') {
     const error = new Error(`Could not suggest a guide for "${field.name}" (${field.category}). ${reason}`);
-    error.code = 'INCOMPLETE_FIELD_GUIDES';
+    error.code = code;
     return error;
 }
 
+function emptyResponse(error) {
+    // Older hosts throw this exact error from generateRaw after cleaning a reply.
+    return error?.code === 'FIELD_GUIDE_EMPTY' || (!error?.code && error?.message === 'No message generated');
+}
+
 function modelConnection(context) {
-    if (context?.mainApi === 'openai') {
-        const settings = context.chatCompletionSettings;
-        return JSON.stringify([context.mainApi, settings?.chat_completion_source, settings?.custom_url, settings?.reverse_proxy]);
+    const selected = id => globalThis.document?.getElementById(id)?.value;
+    const api = context?.mainApi || selected('main_api');
+    if (api === 'openai') {
+        const settings = context?.chatCompletionSettings;
+        return JSON.stringify([api, settings?.chat_completion_source || selected('chat_completion_source'), settings?.custom_url, settings?.reverse_proxy]);
     }
-    const type = context?.textCompletionSettings?.type;
-    return JSON.stringify([context?.mainApi, type, type && context.getTextGenServer?.(type)]);
+    const type = context?.textCompletionSettings?.type || selected('textgen_type');
+    return JSON.stringify([api, type, type && context?.getTextGenServer?.(type)]);
 }
 
 // Both actions share the same busy flag, including the gaps between batch requests.
@@ -197,8 +204,16 @@ export function createFieldDefinitionSuggester({ getContext, getBridge, isGenera
 
     async function requestSingle(metadata, assertCurrent, modelId) {
         assertCurrent();
-        // Keep the host's configured output budget, including reasoning tokens.
-        const output = await generate(singlePrompt(metadata), undefined, false, modelId);
+        let output;
+        try {
+            output = await generate(singlePrompt(metadata), undefined, false, modelId);
+        } catch (error) {
+            assertCurrent();
+            if (error?.code === 'FIELD_GUIDE_OUTPUT_LIMIT') throw incomplete(metadata, error.message, error.code);
+            if (!emptyResponse(error)) throw error;
+            const cause = error.code ? error.message : 'The AI returned no guide text. Check the response length or choose a different suggestion model.';
+            throw incomplete(metadata, cause, 'FIELD_GUIDE_EMPTY');
+        }
         assertCurrent();
         return output;
     }
@@ -223,7 +238,14 @@ export function createFieldDefinitionSuggester({ getContext, getBridge, isGenera
                 let missing = batch;
                 if (useBatches && batch.length > 1) {
                     assertCurrent();
-                    const output = await generate(batchPrompt(batch), 256 + 128 * batch.length, true, modelId);
+                    let output;
+                    try {
+                        // Use the configured response length for reasoning and the final answer.
+                        output = await generate(batchPrompt(batch), undefined, true, modelId);
+                    } catch (error) {
+                        // A budget that cannot fit eight records may still fit one.
+                        if (!emptyResponse(error) && error?.code !== 'FIELD_GUIDE_OUTPUT_LIMIT') throw error;
+                    }
                     assertCurrent();
                     const accepted = readBatch(output, batch);
                     missing = batch.filter(field => !Object.hasOwn(accepted, field.key));

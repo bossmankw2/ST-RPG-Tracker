@@ -3,9 +3,9 @@
     "loading_order": 100,
     "requires": [],
     "optional": [],
-    "js": "index.js",
+    "js": "dist/tracker-1.5.3.js",
     "author": "Soyo",
-    "version": "1.5.2",
+    "version": "1.5.3",
     "description": "Extension that tracks, stores, and updates RPG status for the user and active characters using state persistence.",
     "generate_interceptor": "RPGTracker_interceptGeneration"
 }

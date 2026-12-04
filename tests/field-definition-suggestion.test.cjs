@@ -158,7 +158,7 @@ test('bulk suggestions send bounded metadata-only batches and map reordered repl
     state.output = prompt => '<think>reasoning</think>\n```json\n' + JSON.stringify(rowsFor(prompt).reverse()) + '\n```';
     const result = await api.suggestFieldDefinitions(selection);
     assert.deepEqual(state.calls.map(prompt => inputOf(prompt).length), [8, 8, 2]);
-    assert.deepEqual(state.budgets, [1280, 1280, 512]);
+    assert.deepEqual(state.budgets, [undefined, undefined, undefined], 'all batches inherit the configured response length');
     assert.deepEqual(inputOf(state.calls[1])[0], { key: 'status_HP', category: 'status', name: 'Health',
         type: 'consumable', min: 0, max: 100 });
     assert.equal(inputOf(state.calls[0])[0].current_guideline, selection[0].definition);
@@ -173,6 +173,61 @@ test('malformed input fails before any provider call', async () => {
     }
     assert.deepEqual(await api.suggestFieldDefinitions([]), {});
     assert.equal(state.calls.length, 0);
+});
+
+test('OpenRouter guide reads only final text and ignores reasoning blocks and blank alternative slots', async () => {
+    const { readFieldGuideResponse: read } = await loadEsm('src/core/FieldGuideResponse.js');
+    const extract = () => assert.fail('ST chat extraction can flatten reasoning into visible text');
+    const data = { choices: [{ finish_reason: 'stop', message: {
+        reasoning: 'Private chain.', content: [
+            { type: 'reasoning', text: 'Private chain.' }, { type: 'text', text: 'Record ' }, { type: 'text', text: 'appearance.' },
+        ],
+    } }] };
+    assert.equal(read(data, 'openai', extract), 'Record appearance.');
+    assert.equal(read({ choices: [{ message: { content: '' }, text: 'Alternative final answer.' }] }, 'openai', extract), 'Alternative final answer.');
+    assert.equal(read({ choices: [{ message: { content: null } }], responseContent: { parts: [{ thought: true, text: 'Private.' }, { text: 'Final.' }] } }, 'openai', extract), 'Final.');
+    assert.equal(read({ results: [{ text: 'Legacy final.' }] }, 'kobold', data => data.results[0].text), 'Legacy final.');
+    assert.equal(read('<think>Private.</think>Final.'), 'Final.');
+    for (const raw of [null, '<analysis>Private unfinished.', { choices: [{ message: { content: null, tool_calls: [{ function: { arguments: 'not a guide' } }] } }] }]) {
+        assert.throws(() => read(raw, 'openai', extract), { code: 'FIELD_GUIDE_EMPTY' });
+    }
+    const onlyReasoning = { choices: [{ finish_reason: 'stop', message: { reasoning: 'Private chain.', content: null } }] };
+    assert.throws(() => read(onlyReasoning, 'openai', extract), error =>
+        error.code === 'FIELD_GUIDE_EMPTY' && /reasoning without a final answer/.test(error.message)
+        && error.message.includes('finish_reason=stop') && !error.message.includes('Private'));
+});
+
+test('provider stop reasons and errors stop the batch without starting a run of individual requests', async () => {
+    const { readFieldGuideResponse: read } = await loadEsm('src/core/FieldGuideResponse.js');
+    const { api, state } = await setup();
+    for (const [raw, code] of [
+        [{ choices: [{ finish_reason: 'content_filter', message: { content: '' } }] }, 'FIELD_GUIDE_BLOCKED'],
+        [{ choices: [{ message: { content: [{ type: 'refusal', refusal: 'Provider refusal text.' }] } }] }, 'FIELD_GUIDE_BLOCKED'],
+        [{ choices: [{ finish_reason: 'error', error: { code: 503 }, text: 'Incomplete.' }] }, 'FIELD_GUIDE_PROVIDER_ERROR'],
+    ]) {
+        state.calls.length = 0;
+        state.output = () => read(raw, 'openai');
+        await assert.rejects(api.suggestFieldDefinitions(fields(97)), { code });
+        assert.equal(state.calls.length, 1);
+        assert.equal(api.isFieldDefinitionSuggesting(), false);
+    }
+});
+
+test('an empty or truncated batch can recover on single guides and stops if the first single also fails', async () => {
+    const { api, state } = await setup();
+    const { readFieldGuideResponse: read } = await loadEsm('src/core/FieldGuideResponse.js');
+    const empty = () => read({ choices: [{ message: { reasoning: 'Hidden.', content: null } }] }, 'openai');
+    const length = () => read({ choices: [{ finish_reason: 'length', message: { reasoning_details: [{ text: 'Private reasoning.' }], content: 'An incomplete' } }] }, 'openai');
+    for (const [reject, code] of [[() => { throw new Error('No message generated'); }, 'FIELD_GUIDE_EMPTY'], [empty, 'FIELD_GUIDE_EMPTY'], [length, 'FIELD_GUIDE_OUTPUT_LIMIT']]) {
+        state.calls.length = 0;
+        state.output = prompt => Array.isArray(inputOf(prompt)) ? reject() : `Describe ${inputOf(prompt).name}.`;
+        assert.equal(Object.keys(await api.suggestFieldDefinitions(fields(97))).length, 97);
+        assert.equal(state.calls.length, 98);
+        state.calls.length = 0;
+        state.output = reject;
+        await assert.rejects(api.suggestFieldDefinitions(fields(97)), error => error.code === code && error.message.includes('Custom 0'));
+        assert.equal(state.calls.length, 2);
+    }
 });
 
 test('bulk operation blocks other requests, stops on stale chat/draft, and releases its lock after failure', async () => {

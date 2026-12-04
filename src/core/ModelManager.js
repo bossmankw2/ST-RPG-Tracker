@@ -1,4 +1,6 @@
 import { getContext, extension_settings } from "../../../../../extensions.js";
+import * as chatApi from "../../../../../openai.js";
+import { readFieldGuideResponse } from "./FieldGuideResponse.js";
 import * as hostScript from "../../../../../../script.js";
 import { buildDefinitionPromptWrapper, buildCleanStatusPrompt, buildStaticDefinitionsPrompt, buildAddonSection } from "./ActivePrompt.js";
 import { DEFAULT_PROMPT_HEADER_MERGED, DEFAULT_PROMPT_FOOTER_MERGED, DEFAULT_READONLY_CONTEXT_HEADER } from "./PromptSchema.js";
@@ -58,30 +60,55 @@ export async function executeQuietPromptWithModelOverride(extensionName, prompt,
         () => generateQuietPrompt(prompt, sendChat, false, 'quiet'), clearExtensionPrompt, true);
 }
 
-/** Scan exactly the supplied reply without SillyTavern adding chat history. */
-export async function executeMessageScanPrompt(extensionName, prompt) {
-    return executeRawTrackerPrompt(extensionName, prompt);
-}
-
-/** Suggest editable field guidance without adding chat history or saving tracker data. */
-export async function executeFieldDefinitionPrompt(extensionName, prompt, responseLength, structured = false, modelId) {
-    const selectedModel = typeof modelId === 'string' ? modelId.trim() : '';
-    return executeRawTrackerPrompt(extensionName, prompt, responseLength, structured, selectedModel);
+function activeConnection(context) {
+    const control = id => globalThis.document?.getElementById(id)?.value;
+    const mainApi = context?.mainApi || hostScript.main_api || control('main_api') || '';
+    const settings = context?.chatCompletionSettings || chatApi.oai_settings;
+    let source = '';
+    if (mainApi === 'openai') source = settings?.chat_completion_source || control('chat_completion_source') || '';
+    if (mainApi === 'textgenerationwebui') source = context?.textCompletionSettings?.type || control('textgen_type') || '';
+    return { mainApi, source, settings };
 }
 
 export function canSelectFieldDefinitionModel(context) {
-    let service;
-    if (context?.mainApi === 'openai' && context.chatCompletionSettings?.chat_completion_source !== 'azure_openai') {
-        service = context.ChatCompletionService;
-    } else if (context?.mainApi === 'textgenerationwebui'
-        && !['koboldcpp', 'huggingface'].includes(context.textCompletionSettings?.type)
-        && typeof hostScript.createRawPrompt === 'function' && typeof hostScript.getMaxResponseTokens === 'function') {
-        service = context.TextCompletionService;
+    const { mainApi, source } = activeConnection(context);
+    if (mainApi === 'openai' && source !== 'azure_openai') {
+        const service = context?.ChatCompletionService;
+        if (typeof service?.presetToGeneratePayload === 'function' && typeof service.sendRequest === 'function') return true;
+        return source === 'openrouter' && typeof (context?.getRequestHeaders || hostScript.getRequestHeaders) === 'function';
     }
-    return typeof service?.presetToGeneratePayload === 'function' && typeof service?.sendRequest === 'function';
+    const service = context?.TextCompletionService;
+    return mainApi === 'textgenerationwebui' && !['koboldcpp', 'huggingface'].includes(source)
+        && typeof service?.presetToGeneratePayload === 'function' && typeof service.sendRequest === 'function'
+        && typeof hostScript.createRawPrompt === 'function' && typeof hostScript.getMaxResponseTokens === 'function';
 }
 
-async function requestFieldModel(context, prompt, model, responseLength) {
+// Older ST versions expose the OpenRouter connection and authenticated route
+// without exposing the per-request service on getContext().
+async function requestOpenRouterGuide(context, settings, messages, model, responseLength, signal) {
+    let payload;
+    if (settings?.chat_completion_source === 'openrouter' && typeof chatApi.createGenerationParameters === 'function') {
+        const options = responseLength ? { ...settings, openai_max_tokens: responseLength } : settings;
+        const result = await chatApi.createGenerationParameters(options, model, 'quiet', messages);
+        payload = result.generate_data;
+    } else {
+        payload = {
+            chat_completion_source: 'openrouter', model, messages, stream: false,
+            max_tokens: responseLength ?? settings?.openai_max_tokens,
+            provider: settings?.openrouter_providers, allow_fallbacks: settings?.openrouter_allow_fallbacks,
+            use_fallback: settings?.openrouter_use_fallback, quantizations: settings?.openrouter_quantizations,
+            middleout: settings?.openrouter_middleout,
+        };
+    }
+    const headers = context?.getRequestHeaders || hostScript.getRequestHeaders;
+    const response = await window.fetch('/api/backends/chat-completions/generate', {
+        method: 'POST', headers: headers(), body: JSON.stringify(payload), signal,
+    });
+    if (!response.ok) throw new Error(`SillyTavern's OpenRouter request failed (HTTP ${response.status}).`);
+    return response.json();
+}
+
+async function requestFieldModel(context, connection, prompt, model, responseLength) {
     if (!canSelectFieldDefinitionModel(context)) {
         const error = new Error('The active SillyTavern connection cannot select a model per request. Choose the default suggestion model.');
         error.code = 'FIELD_MODEL_UNAVAILABLE';
@@ -92,44 +119,69 @@ async function requestFieldModel(context, prompt, model, responseLength) {
     const stopEvent = context.eventTypes?.GENERATION_STOPPED;
     if (stopEvent) context.eventSource.on(stopEvent, stop);
     try {
-        // Build a fresh payload with the active connection and chosen model so ST can
-        // apply that model's token and sampling parameters without changing settings.
-        const chatCompletion = context.mainApi === 'openai';
+        const { mainApi, settings } = connection;
+        const chatCompletion = mainApi === 'openai';
         const service = chatCompletion ? context.ChatCompletionService : context.TextCompletionService;
+        const request = chatCompletion
+            ? { model, messages: [{ role: 'user', content: prompt }] }
+            : { model, prompt: hostScript.createRawPrompt(prompt, mainApi, false, false, '', '') };
+        if (typeof service?.presetToGeneratePayload !== 'function' || typeof service.sendRequest !== 'function') {
+            return await requestOpenRouterGuide(context, settings, request.messages, model, responseLength, controller.signal);
+        }
+        // Building against the actual guide model preserves provider-specific generation parameters.
         const preset = chatCompletion
             ? (responseLength ? { openai_max_tokens: responseLength } : {})
             : { genamt: responseLength ?? hostScript.getMaxResponseTokens() };
-        const request = chatCompletion
-            ? { model, messages: [{ role: 'user', content: prompt }] }
-            : { model, prompt: hostScript.createRawPrompt(prompt, context.mainApi, false, false, '', '') };
         const payload = await service.presetToGeneratePayload(preset, {}, request);
-        const response = await service.sendRequest(payload, true, controller.signal);
-        return response.content;
+        return await service.sendRequest(payload, false, controller.signal);
     } finally {
         if (stopEvent) context.eventSource.removeListener(stopEvent, stop);
     }
 }
 
-async function executeRawTrackerPrompt(extensionName, prompt, responseLength, structured = false, selectedModel = '') {
-    const context = getContext();
-    const useRawData = structured && typeof context?.generateRawData === 'function'
-        && typeof context.extractMessageFromData === 'function';
-    if (!selectedModel && !useRawData && typeof context?.generateRaw !== 'function') {
-        throw new Error('This SillyTavern version does not provide the raw generation API.');
-    }
+function assertTrackerIdle() {
     if (globalThis.rpgTracker_isQuietUpdating || window.RPGBridge?.isQuietUpdating) {
         throw new Error('Another tracker update is already running. Please wait for it to finish.');
     }
+}
+
+/** Scan exactly the supplied reply without SillyTavern adding chat history. */
+export async function executeMessageScanPrompt(extensionName, prompt) {
+    const context = getContext();
+    if (typeof context?.generateRaw !== 'function') {
+        throw new Error('This SillyTavern version does not provide the raw generation API.');
+    }
+    assertTrackerIdle();
+    return executeWithModelOverride(extensionName, null, () => context.generateRaw({ prompt, trimNames: false }), false, false);
+}
+
+/** Read provider output for editable guides before ST applies chat display formatting. */
+export async function executeFieldDefinitionPrompt(extensionName, prompt, responseLength, structured = false, modelId) {
+    const context = getContext();
+    const connection = activeConnection(context);
+    const tracker = window.RPGBridge?.latestSettings || extension_settings[extensionName] || {};
+    const explicit = typeof modelId === 'string' && modelId.trim();
+    const inherited = tracker.useCustomModel && tracker.customModel?.trim();
+    const router = connection.mainApi === 'openai' && connection.source === 'openrouter';
+    const routerModel = router && (typeof context?.getChatCompletionModel === 'function'
+        ? context.getChatCompletionModel()
+        : connection.settings?.openrouter_model ?? globalThis.document?.getElementById('model_openrouter_select')?.value);
+    // SillyTavern sends a null model for the OpenRouter website default.
+    const requested = explicit || inherited;
+    // A 1.5.2 account may already have saved this option as its override.
+    const websiteDefault = router && requested === 'OR_Website';
+    const model = websiteDefault ? null : requested || (routerModel !== 'OR_Website' && routerModel);
+    const useSelected = explicit || ((model || websiteDefault) && canSelectFieldDefinitionModel(context));
+    assertTrackerIdle();
     return executeWithModelOverride(extensionName, null, async () => {
-        if (selectedModel) return requestFieldModel(context, prompt, selectedModel, responseLength);
-        if (useRawData) {
-            // Chat display regexes and stop-string trimming can remove JSON delimiters.
-            const api = context.mainApi;
-            const data = await context.generateRawData({ prompt, api, responseLength });
-            return context.extractMessageFromData(data, api);
-        }
-        return context.generateRaw({ prompt, trimNames: false, responseLength });
-    }, false, false, !selectedModel);
+        const api = connection.mainApi || undefined;
+        let data;
+        if (useSelected) data = await requestFieldModel(context, connection, prompt, model, responseLength);
+        else if (typeof context?.generateRawData === 'function') data = await context.generateRawData({ prompt, api, responseLength });
+        else if (typeof context?.generateRaw === 'function') data = await context.generateRaw({ prompt, trimNames: false, responseLength });
+        else throw new Error('This SillyTavern version does not provide the raw generation API.');
+        return readFieldGuideResponse(data, api, context.extractMessageFromData || hostScript.extractMessageFromData);
+    }, false, false, !useSelected);
 }
 
 async function executeWithModelOverride(extensionName, customModel, generate, clearExtensionPrompt, restorePrompt, useTrackerModel = true) {
@@ -227,15 +279,12 @@ async function executeWithModelOverride(extensionName, customModel, generate, cl
  */
 export function getAvailableModels() {
     const context = getContext();
-    const mainApi = context?.mainApi || document.getElementById('main_api')?.value || '';
+    const { mainApi, source } = activeConnection(context);
     const chatCompletion = mainApi === 'openai';
     const textCompletion = mainApi === 'textgenerationwebui';
-    let source = '';
-    if (chatCompletion) source = context?.chatCompletionSettings?.chat_completion_source || document.getElementById('chat_completion_source')?.value || '';
-    if (textCompletion) source = context?.textCompletionSettings?.type || document.getElementById('textgen_type')?.value || '';
     const container = document.getElementById(mainApi === 'koboldhorde' ? 'kobold_horde' : `${mainApi}_api`);
     const models = new Map();
-    let currentModel = '';
+    let currentModel = chatCompletion ? context?.getChatCompletionModel?.() || '' : '';
     const sourceAttribute = chatCompletion ? 'data-source' : 'data-tg-type';
     const controls = container?.querySelectorAll('select[id*="model"], input[id*="model"]') || [];
     for (const control of controls) {
@@ -247,14 +296,15 @@ export function getAvailableModels() {
         if (/auth|key|proxy|preset|sort|region|provider|quantization|format|type|strategy|middleout|resolution|aspect_ratio/i.test(control.id)) continue;
         if (control.tagName === 'INPUT' && !['text', 'search'].includes(control.type)) continue;
         const value = control.value.trim();
-        if (!currentModel && value) currentModel = value;
+        const websiteDefault = id => source === 'openrouter' && id === 'OR_Website';
+        if (!currentModel && !websiteDefault(value) && value) currentModel = value;
         const options = control.options || control.list?.options || [];
         for (const option of options) {
             const id = option.value.trim();
-            if (!id || option.disabled || /connect to|click 'connect'|not loaded|express mode|full version/i.test(id)) continue;
+            if (!id || websiteDefault(id) || option.disabled || /connect to|click 'connect'|not loaded|express mode|full version/i.test(id)) continue;
             models.set(id, option.label?.trim() || id);
         }
-        if (value && !models.has(value)) models.set(value, value);
+        if (value && !websiteDefault(value) && !models.has(value)) models.set(value, value);
     }
 
     return {

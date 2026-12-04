@@ -3,7 +3,7 @@ import styles from './PromptEditor.module.css';
 
 export default function SuggestionModelPicker({ info, value, trackerModel, disabled, onRefresh, onChange }) {
   const [enteringId, setEnteringId] = useState(false);
-  const listed = info?.models.some(model => model.value === value);
+  const listed = info?.models?.some(model => model.value === value);
   const manual = info?.canSelectFieldModel && (enteringId || (value && !listed));
   const defaultModel = trackerModel || info?.currentModel;
   return (
@@ -43,7 +43,10 @@ export default function SuggestionModelPicker({ info, value, trackerModel, disab
           />
         </label>
       )}
-      {info && !info.canSelectFieldModel && <small>This connection uses its configured model for suggestions.</small>}
+      {info && typeof info.canSelectFieldModel !== 'boolean' && (
+        <small>Reload SillyTavern to finish loading the updated model picker.</small>
+      )}
+      {info?.canSelectFieldModel === false && <small>This connection uses its configured model for suggestions.</small>}
     </div>
   );
 }

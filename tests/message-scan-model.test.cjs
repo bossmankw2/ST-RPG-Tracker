@@ -11,11 +11,11 @@ async function loadModel(options = {}) {
     const rawCalls = [];
     const quietCalls = [];
     const settings = { enabled: true, ...options.settings };
-    const originalFetch = async (...args) => { requests.push(args); return { ok: true }; };
+    const originalFetch = async (...args) => { requests.push(args); return options.response || { ok: true }; };
     const originalAjax = (...args) => { requests.push(args); return {}; };
     const window = { RPGBridge: { latestSettings: settings, isQuietUpdating: false }, fetch: originalFetch };
     const jquery = Object.assign(() => {}, { ajax: originalAjax });
-    const context = vm.createContext({ window, $: jquery, console, AbortController });
+    const context = vm.createContext({ window, $: jquery, console, AbortController, document: options.document });
     const host = options.missingRaw ? {} : {
         async generateRaw(params) {
             rawCalls.push(params);
@@ -36,6 +36,7 @@ async function loadModel(options = {}) {
     };
     const overrides = {
         ...scriptExports,
+        ...options.script,
         getContext: () => host,
         extension_settings: { tracker: settings, extension_prompts: {} },
     };
@@ -43,9 +44,13 @@ async function loadModel(options = {}) {
         .map(([, names, specifier]) => [specifier, names.split(',').map(name => name.trim())]));
     const entry = new vm.SourceTextModule(source, { context });
     await entry.link(specifier => {
-        const names = specifier.endsWith('/script.js') ? Object.keys(scriptExports) : imported.get(specifier);
-        return new vm.SyntheticModule(names, function () {
-            for (const name of names) this.setExport(name, overrides[name] ?? (() => ''));
+        if (specifier === './FieldGuideResponse.js') {
+            return new vm.SourceTextModule(fs.readFileSync(path.resolve(__dirname, '../src/core/FieldGuideResponse.js'), 'utf8'), { context });
+        }
+        const names = specifier.endsWith('/script.js') ? Object.keys({ ...scriptExports, ...options.script }) : imported.get(specifier);
+        const exports = specifier.endsWith('/openai.js') ? (options.chatApi || {}) : overrides;
+        return new vm.SyntheticModule(names || Object.keys(exports), function () {
+            for (const name of names || Object.keys(exports)) this.setExport(name, exports[name] ?? (() => ''));
         }, { context });
     });
     await entry.evaluate();
@@ -120,7 +125,7 @@ test('older hosts serve structured batches through generateRaw with the requeste
     assert.equal(model.prompts.length, 0);
 });
 
-test('structured guides read the provider text before ST cleans chat output', async () => {
+test('batch and individual guides read the provider text before ST cleans chat output', async () => {
     const text = '[{"key":"profile_Name","guideline":"Track the displayed name."}]';
     const calls = [];
     const model = await loadModel({
@@ -149,10 +154,10 @@ test('structured guides read the provider text before ST cleans chat output', as
     assert.equal(calls[0].prompt, 'batch');
     assert.equal(JSON.parse(model.requests[0][1].body).model, 'guide-model');
     assert.equal(model.window.fetch, model.originalFetch);
-    assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'plain'), text.slice(0, -1));
+    assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'plain'), text);
     assert.equal(await model.api.executeMessageScanPrompt('tracker', 'scan'), text.slice(0, -1));
-    assert.equal(calls.length, 1);
-    assert.equal(model.rawCalls.length, 2);
+    assert.equal(calls.length, 2);
+    assert.equal(model.rawCalls.length, 1);
 });
 
 test('explicit guideline model uses a request-local chat payload with the active settings and leaves other requests alone', async () => {
@@ -169,7 +174,7 @@ test('explicit guideline model uses a request-local chat payload with the active
                         return { ...connection, ...preset, ...request };
                     },
                     async sendRequest(data, extract, signal) {
-                        assert.equal(extract, true);
+                        assert.equal(extract, false);
                         assert.equal(signal.aborted, false);
                         assert.equal(model.window.RPGBridge.isQuietUpdating, true);
                         await model.window.fetch('/unrelated', { body: JSON.stringify({ model: 'another-extension' }) });
@@ -253,4 +258,106 @@ test('unavailable per-request model API and fixed-model connections keep the def
         assert.equal(await model.api.executeFieldDefinitionPrompt('t', 'p', 1280, true, ' '), '{}');
         assert.equal(model.window.RPGBridge.isQuietUpdating, false);
     }
+});
+
+test('OpenRouter can choose a guide model without a context service, inheriting account routing on the authenticated ST route', async () => {
+    const settings = {
+        chat_completion_source: 'openrouter', openrouter_model: 'router/chat', openai_max_tokens: 6144,
+        openrouter_providers: ['A'], openrouter_allow_fallbacks: false, openrouter_middleout: true,
+    };
+    const model = await loadModel({
+        host: { getRequestHeaders: () => ({ 'X-CSRF-Token': 'fixture' }) },
+        script: { main_api: 'openai' },
+        chatApi: { oai_settings: settings },
+        document: { getElementById: () => null },
+        settings: { useCustomModel: true, customModel: 'router/tracker' },
+        response: { ok: true, json: async () => ({ choices: [{ message: { content: 'Describe visible traits.' } }] }) },
+    });
+    assert.equal(model.api.getAvailableModels().canSelectFieldModel, true);
+    assert.equal(model.api.getAvailableModels().connectionKey, 'openai/openrouter');
+    assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'a guide', undefined, false), 'Describe visible traits.');
+    assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'a batch', undefined, true, 'router/guides'), 'Describe visible traits.');
+    model.window.RPGBridge.latestSettings.useCustomModel = false;
+    await model.api.executeFieldDefinitionPrompt('tracker', 'default', undefined, false);
+    for (const [i, [url, options]] of model.requests.entries()) {
+        assert.equal(url, '/api/backends/chat-completions/generate');
+        assert.equal(options.headers['X-CSRF-Token'], 'fixture');
+        const payload = JSON.parse(options.body);
+        assert.equal(payload.model, ['router/tracker', 'router/guides', 'router/chat'][i]);
+        assert.equal(payload.chat_completion_source, 'openrouter');
+        assert.equal(payload.max_tokens, 6144);
+        assert.equal(payload.allow_fallbacks, false);
+        assert.deepEqual(payload.provider, ['A']);
+        assert.equal(payload.middleout, true);
+        assert.deepEqual(payload.messages, [{ role:'user', content:['a guide','a batch','default'][i] }]);
+    }
+    assert.equal(settings.openrouter_model, 'router/chat');
+    assert.equal(model.window.fetch, model.originalFetch);
+    assert.equal(model.rawCalls.length, 0);
+});
+
+test('OpenRouter uses ST model-specific parameters when its low-level builder is available on a compatible host', async () => {
+    const connection = { chat_completion_source: 'openrouter', openai_max_tokens: 4096 };
+    const model = await loadModel({
+        host: { mainApi: 'openai', getRequestHeaders: () => ({}), chatCompletionSettings: connection },
+        chatApi: { createGenerationParameters(settings, target, mode, messages) {
+            assert.equal(mode, 'quiet');
+            assert.equal(target, 'vendor/target');
+            return { generate_data: { model: target, messages, native_options: true, max_tokens: settings.openai_max_tokens } };
+        }},
+        response: {ok:true, json:async () => ({ choices:[{message:{content:'Use the final answer.', reasoning:'Hidden.'}}] })},
+    });
+    assert.equal(await model.api.executeFieldDefinitionPrompt('tracker', 'request', undefined, false, 'vendor/target'), 'Use the final answer.');
+    assert.equal(JSON.parse(model.requests[0][1].body).native_options, true);
+    assert.equal(JSON.parse(model.requests[0][1].body).max_tokens, 4096);
+    assert.equal(model.window.RPGBridge.isQuietUpdating, false);
+});
+
+test('HTTP failures from the OpenRouter fallback preserve status and never change the chat model', async () => {
+    const model = await loadModel({
+        document: {getElementById: id => ({value: {main_api:'openai', chat_completion_source:'openrouter'}[id] || ''})},
+        host: {getRequestHeaders: () => ({})},
+        response: {ok:false, status:429},
+    });
+    await assert.rejects(model.api.executeFieldDefinitionPrompt('t', 'p', undefined, false, 'new'), /HTTP 429/);
+    assert.equal(model.requests.length, 1);
+    assert.equal(model.window.RPGBridge.isQuietUpdating, false);
+    assert.equal(model.window.fetch, model.originalFetch);
+    assert.equal(model.rawCalls.length, 0);
+});
+
+test('OpenRouter website default uses ST default generation instead of treating its placeholder as a model ID', async () => {
+    const model = await loadModel({
+        host: {
+            mainApi: 'openai', getRequestHeaders: () => ({}),
+            getChatCompletionModel: () => null,
+            chatCompletionSettings: { chat_completion_source: 'openrouter', openrouter_model: 'OR_Website' },
+        },
+        raw: () => 'Use the configured website default.',
+    });
+    assert.equal(await model.api.executeFieldDefinitionPrompt('t', 'p'), 'Use the configured website default.');
+    assert.equal(model.rawCalls.length, 1);
+    assert.equal(model.requests.length, 0);
+});
+
+test('OpenRouter website default saved as an override in 1.5.2 sends a null model', async () => {
+    const payloads = [];
+    const model = await loadModel({
+        settings: { useCustomModel: true, customModel: 'OR_Website' },
+        host: {
+            mainApi: 'openai',
+            chatCompletionSettings: { chat_completion_source: 'openrouter', openrouter_model: 'chat-model' },
+            ChatCompletionService: {
+                presetToGeneratePayload: (_, __, request) => request,
+                sendRequest(payload) {
+                    payloads.push(payload);
+                    return { choices: [{ message: { content: 'A guide.' } }] };
+                },
+            },
+        },
+    });
+    for (const id of [undefined, 'OR_Website']) {
+        await model.api.executeFieldDefinitionPrompt('t', 'p', undefined, true, id);
+    }
+    assert.deepEqual(payloads.map(payload => payload.model), [null, null]);
 });

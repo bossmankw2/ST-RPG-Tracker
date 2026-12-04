@@ -28,7 +28,10 @@ import { getCurrentTurnKey } from '../core/JSONTracker_Timeline.js';
 const guideKey = field => `${field.category}_${field.id}`;
 
 function suggestionFailureMessage(error) {
-  if (error?.code === 'INCOMPLETE_FIELD_GUIDES' || error?.code === 'FIELD_MODEL_UNAVAILABLE') return error.message;
+  if (['INCOMPLETE_FIELD_GUIDES', 'FIELD_MODEL_UNAVAILABLE', 'FIELD_GUIDE_EMPTY',
+    'FIELD_GUIDE_BLOCKED', 'FIELD_GUIDE_OUTPUT_LIMIT', 'FIELD_GUIDE_PROVIDER_ERROR'].includes(error?.code)) {
+    return error.message;
+  }
   // ST text completions can reject with the response body instead of an Error.
   const message = [error, error?.message, error?.status, error?.code, error?.error,
     error?.error?.message, error?.error?.code, error?.error?.type, error?.statusText]
@@ -38,6 +41,7 @@ function suggestionFailureMessage(error) {
   if (/does not provide the raw generation API/i.test(message)) return 'This SillyTavern version does not provide the raw generation API.';
   if (/429|rate[ _-]?limit|quota|too many requests/i.test(message)) return 'The AI provider hit a rate or quota limit. Check the limit before retrying.';
   if (/401|403|unauthori[sz]ed|invalid api key/i.test(message)) return 'The AI provider denied this request. Check the active connection in SillyTavern.';
+  if (/model[_ -]not[_ -]found|unknown model|no endpoints found|model.{0,100}(?:not found|not available|does not exist)/i.test(message)) return 'The provider could not serve that model. Choose an available suggestion model and retry.';
   if (/network|failed to fetch|fetch failed|timed? ?out|connection reset/i.test(message)) return 'The AI connection was interrupted. Check the connection and retry.';
   if (/no message generated|empty response/i.test(message)) return 'The AI returned no guide text. Check the model and its response length.';
   if (/aborted|cancelled|canceled/i.test(message)) return 'Generation stopped.';

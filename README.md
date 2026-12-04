@@ -121,6 +121,11 @@ a model offered by the active provider or enter its model ID. SillyTavern
 remembers the choice for that provider on your account. Connections that serve
 a fixed model use their configured model.
 
+For **Chat Completion → OpenRouter**, both **Suggest** and **Suggest All** use
+SillyTavern’s configured response length. If a model returns only reasoning or
+runs out of output tokens, the editor shows the cause when the provider reports
+it. You can retry the remaining fields with a different suggestion model.
+
 **Suggest All** fills the empty guidelines across all three groups. Choose the
 all-fields option and confirm to regenerate existing guides too. The AI receives
 up to eight fields per request. The progress count shows how many valid guides
@@ -201,4 +206,9 @@ npm run build
 
 `npm test` runs focused regression tests for locks, timeline restoration, sorting, preset migration/persistence, and accepted-change recaps. The test loader uses Node's experimental VM modules because the extension's native browser modules are ESM while the package metadata remains CommonJS.
 
-`npm run build` compiles `src/main.jsx` into the extension's tracked `dist/bundle.js`, including its styles. Run it after React/CSS changes before installing or updating the extension in SillyTavern. `npm run build:watch` rebuilds while editing; reload SillyTavern to load the updated bundle. Native integration modules under `src/core` are also served directly by SillyTavern, so distribute the full extension, not only the bundle.
+Run `npm run build` after editing the native integration, React UI or styles.
+Vite builds the entry in `src/extension.js` and the UI in `src/main.jsx`.
+The build sets the JS entry in `manifest.json` to the file for that release
+and writes its matching chunks under `dist/`. Include the manifest and all
+built chunks when releasing. `npm run build:watch` rebuilds while editing.
+Reload SillyTavern to load the updated extension.

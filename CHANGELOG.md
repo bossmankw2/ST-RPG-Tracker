@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.3 — 2026-12-04
+
+- Fix the disabled OpenRouter suggestion model picker seen after a warm upgrade. The manifest now loads a versioned tracker entry and matching UI chunks.
+- Route guide requests with the selected OpenRouter model and the active SillyTavern connection. Support hosts without a per-request model service, and respect the account’s configured response length for both batches and individual fields.
+- Read final-answer content from OpenRouter replies, including typed text blocks. If a batch is empty or reaches its output limit, try one individual guide. When the individual request also fails, show the field and cause. Refusals and provider errors stop the run and retain its completed guides.
+
 ## 1.5.2 — 2026-12-04
 
 - Fix **Suggest All** stopping every few guides when a model returns prose for batch requests. Keep valid keyed results and use individual **Suggest** requests for missing guides. If the model returns no usable keys, finish the run one field at a time.
