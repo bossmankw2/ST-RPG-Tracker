@@ -9,12 +9,15 @@ export default function DefinitionPresetControls({
   const [presets, setPresets] = useState([]);
   const [selectedId, setSelectedId] = useState('');
   const [name, setName] = useState('');
+  const [renaming, setRenaming] = useState(false);
   const [busy, setBusy] = useState('refresh');
   const [ready, setReady] = useState(false);
   const [notice, setNotice] = useState('Loading field definition presets…');
   const mountedRef = useRef(true);
   const pendingRef = useRef(null);
   const initialReadRef = useRef(null);
+  const selected = presets.find(preset => preset.id === selectedId);
+  const saveName = selected && !renaming ? selected.name : name.trim();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -26,7 +29,7 @@ export default function DefinitionPresetControls({
       if (!active) return;
       setPresets(result.presets);
       setReady(true);
-      setNotice(result.presets.length ? 'Choose a preset to load or update.' : 'No server presets yet. Name this draft and save it below.');
+      setNotice(result.presets.length ? '' : 'No presets saved on this server account yet.');
     }).catch(error => {
       if (active) setNotice(error?.message || 'Could not read server presets. Try Refresh.');
     }).finally(() => {
@@ -66,34 +69,33 @@ export default function DefinitionPresetControls({
     if (!active()) return;
     setPresets(result.presets);
     setReady(true);
-    const selected = result.presets.find(preset => preset.id === selectedId);
-    if (selected) setName(selected.name);
-    else if (selectedId) {
+    if (selectedId && !result.presets.some(preset => preset.id === selectedId)) {
       setSelectedId('');
       setName('');
+      setRenaming(false);
     }
     setNotice('Server preset list refreshed. Your guideline draft was kept.');
   });
 
   const save = () => run('save', async active => {
-    const presetName = name.trim();
-    if (!presetName) throw new Error('Enter a preset name before saving.');
-    const selected = presets.find(preset => preset.id === selectedId);
-    if (selected && !window.confirm(`Replace server preset "${selected.name}" with the current guidelines, saved as "${presetName}"? This affects the preset available on your other devices.`)) {
+    if (!saveName) throw new Error('Enter a preset name before saving.');
+    const renameNotice = selected && saveName !== selected.name ? ` The preset will be renamed to "${saveName}".` : '';
+    if (selected && !window.confirm(`Overwrite "${selected.name}" on this server account with the guidelines in your draft?${renameNotice}`)) {
       setNotice('Server preset kept.');
       return;
     }
     const draft = captureDraft();
     const result = await storage.save({
       id: selected?.id,
-      name: presetName,
+      name: saveName,
       definitions: draft.definitions,
       expectedPreset: selected || null,
     });
     if (!active()) return;
     setPresets(result.presets);
     setSelectedId(result.preset.id);
-    setName(result.preset.name);
+    setName('');
+    setRenaming(false);
     setNotice(`Saved "${result.preset.name}" to this server account. ${isDraftCurrent(draft) ? 'Save Changes to also apply this draft to the chat.' : 'Your newer draft edits were kept; save again to include them in the preset.'}`);
   });
 
@@ -102,7 +104,6 @@ export default function DefinitionPresetControls({
     const result = await storage.load(selectedId);
     if (!active()) return;
     setPresets(result.presets);
-    setName(result.preset.name);
     if (!isDraftCurrent(draft)) {
       setNotice('Load cancelled because the draft or chat changed. Your edits were kept; try loading again.');
       return;
@@ -130,7 +131,6 @@ export default function DefinitionPresetControls({
   });
 
   const remove = () => run('delete', async active => {
-    const selected = presets.find(preset => preset.id === selectedId);
     if (!selected) return;
     if (!window.confirm(`Delete server preset "${selected.name}" from this account? Your current guidelines and chat will be kept.`)) {
       setNotice('Server preset kept.');
@@ -141,14 +141,16 @@ export default function DefinitionPresetControls({
     setPresets(next);
     setSelectedId('');
     setName('');
+    setRenaming(false);
     setNotice(`Deleted "${selected.name}" from the server. Your guideline draft was kept.`);
   });
 
   const selectPreset = event => {
     const id = event.target.value;
     setSelectedId(id);
-    setName(presets.find(preset => preset.id === id)?.name || '');
-    setNotice(id ? 'Load from Server reads this preset into the draft. Save to Server replaces the selected preset.' : 'Enter a name to save a new server preset.');
+    setName('');
+    setRenaming(false);
+    setNotice('');
   };
 
   return (
@@ -157,19 +159,25 @@ export default function DefinitionPresetControls({
       <p className={styles.hint}>Reuse guidelines across chats and devices on this SillyTavern account. Character values and field styles are not included.</p>
       <div className={styles.fields}>
         <label className={styles.field}>
-          <span>Preset</span>
+          <span>Server preset</span>
           <select aria-label="Field definition preset" value={selectedId} onChange={selectPreset} disabled={Boolean(busy) || !ready}>
             <option value="">New preset</option>
             {presets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
           </select>
         </label>
-        <label className={styles.field}>
-          <span>Preset name</span>
+        {selected && <label className={styles.renameOption}>
+          <input type="checkbox" checked={renaming} disabled={Boolean(busy)} onChange={event => {
+            setName(selected.name);
+            setRenaming(event.target.checked);
+          }} /> Rename preset
+        </label>}
+        {(!selected || renaming) && <label className={styles.field}>
+          <span>{renaming ? 'New name' : 'Preset name'}</span>
           <input aria-label="Field definition preset name" value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Fantasy RPG" disabled={Boolean(busy)} />
-        </label>
+        </label>}
       </div>
       <div className={styles.actions}>
-        <button type="button" className="rpg-btn-sm" onClick={save} disabled={Boolean(busy) || !ready || suggestionBusy}>{busy === 'save' ? 'Saving…' : 'Save to Server'}</button>
+        <button type="button" className="rpg-btn-sm" onClick={save} disabled={Boolean(busy) || !ready || suggestionBusy || !saveName}>{busy === 'save' ? 'Saving…' : selected ? 'Overwrite Preset' : 'Save to Server'}</button>
         <button type="button" className="rpg-btn-sm" onClick={load} disabled={Boolean(busy) || !ready || !selectedId || suggestionBusy}>{busy === 'load' ? 'Loading…' : 'Load from Server'}</button>
         <button type="button" className="rpg-btn-sm" onClick={refresh} disabled={Boolean(busy)} aria-label="Refresh field definition presets">{busy === 'refresh' ? 'Refreshing…' : 'Refresh'}</button>
         <button type="button" className={`rpg-btn-sm ${styles.deleteButton}`} onClick={remove} disabled={Boolean(busy) || !ready || !selectedId} aria-label="Delete field definition preset">{busy === 'delete' ? 'Deleting…' : 'Delete'}</button>

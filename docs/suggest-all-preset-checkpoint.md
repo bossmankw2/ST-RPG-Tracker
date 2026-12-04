@@ -10,6 +10,13 @@ return keyed batches. Keep validated guides available in the open editor.
 Use the current draft as the source for an explicit server preset overwrite
 in Field Definitions and Character List, with the selected preset ID as target.
 
-Validate the 71-field run, interruption and retry, draft edits, and replacing
-a selected preset without first loading it. Build the tracked bundle, test,
-and verify the release commit on remote main.
+The mobile browser verified all 71 guides in one run, resume from 55/71, and
+placing four completed guides in the draft after an interruption. Native
+SillyTavern account storage confirmed both preset overwrite flows. The full
+suite passed 169 tests at this checkpoint.
+
+The follow-up report shows two guides recovered per retry in a 97-field run.
+Add a model picker to Field Definitions for individual, bulk and resumed
+requests. Default to the tracker configuration and keep accepted guides when
+switching the model before a retry. Verify the outgoing model and the host
+chat settings before publishing the updated bundle.

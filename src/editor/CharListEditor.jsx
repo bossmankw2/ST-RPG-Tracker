@@ -127,15 +127,16 @@ export default function CharListEditor({ onClose }) {
       ? [newChar] : [...previous, newChar]);
   };
 
-  const handleSavePreset = () => runOperation(async () => {
-    const name = currentPresetName.trim();
+  const handleSavePreset = (target = null) => runOperation(async () => {
+    const name = (target ? target.name : currentPresetName).trim();
     if (!name) throw new Error('Enter a preset name before saving.');
-    const duplicate = (sourceRef.current === 'account' && library.find(preset => preset.id === currentPresetId))
+    const duplicate = target || (sourceRef.current === 'account' && library.find(preset => preset.id === currentPresetId))
       || library.find(preset => preset.name?.trim().toLocaleLowerCase() === name.toLocaleLowerCase());
-    if (duplicate && !window.confirm(`Overwrite preset "${duplicate.name}" on this SillyTavern account?`)) return;
+    if (duplicate && !window.confirm(`Overwrite preset "${duplicate.name}" on this SillyTavern account with the characters in this draft?`)) return;
     const result = await presetStorage.save({
       id: duplicate?.id, name, data: characters, expectedPreset: duplicate || null,
     });
+    if (!mountedRef.current) return;
     setLibrary(result.presets);
     setCurrentPresetId(result.preset.id);
     setCurrentPresetName(result.preset.name);
@@ -143,10 +144,10 @@ export default function CharListEditor({ onClose }) {
     setNotice({ kind: 'success', text: `Preset "${result.preset.name}" saved on this server. The active chat has not been changed.` });
   });
 
-  const handleLoadPreset = preset => runOperation(async () => {
+  const handleLoadPreset = (preset, packaged) => runOperation(async () => {
     if (!window.confirm(`Load "${preset.name}" into this editor? This replaces the draft. Apply to Chat when you are ready.`)) return;
     let loaded;
-    if (preset.packaged || isPackagedPreset(preset)) {
+    if (packaged || isPackagedPreset(preset)) {
       const folderPath = window.RPGBridge?.extensionFolderPath || 'scripts/extensions/third-party/rpg-tracker-for-sillytavern';
       const filename = preset.file || `${preset.id}.json`;
       if (!/^[^/\\]+\.json$/i.test(filename) || filename.includes('..')) throw new Error('This packaged preset has an invalid filename.');
@@ -232,8 +233,8 @@ export default function CharListEditor({ onClose }) {
   };
 
   const totalPresets = [
-    ...packagedPresets.map(preset => ({ ...preset, packaged: true })),
-    ...library.filter(preset => preset?.id && preset?.name).map(preset => ({ ...preset, packaged: false })),
+    ...packagedPresets.map(preset => ({ preset, packaged: true })),
+    ...library.filter(preset => preset?.id && preset?.name).map(preset => ({ preset, packaged: false })),
   ];
 
   if (editingCharacterId) {
@@ -253,8 +254,8 @@ export default function CharListEditor({ onClose }) {
             <span className={styles.fieldLabel}>Preset name</span>
             <input type="text" className={styles.presetNameInput} value={currentPresetName} disabled={busy} onChange={event => setCurrentPresetName(event.target.value)} placeholder="Name this preset" />
           </label>
-          <button type="button" className="rpg-modal-btn" disabled={busy || !serverReady} onClick={handleSavePreset}>Save Preset</button>
-          <button type="button" className="rpg-modal-btn" disabled={busy} aria-expanded={showDropdown} onClick={() => setShowDropdown(previous => !previous)}>Load Preset</button>
+          <button type="button" className="rpg-modal-btn" disabled={busy || !serverReady} onClick={() => handleSavePreset()}>Save Preset</button>
+          <button type="button" className="rpg-modal-btn" disabled={busy} aria-expanded={showDropdown} onClick={() => setShowDropdown(previous => !previous)}>Server presets</button>
         </div>
 
         <div className={`${styles.notice} ${notice.kind === 'error' ? styles.noticeError : ''}`} role={notice.kind === 'error' ? 'alert' : 'status'} aria-live="polite">
@@ -264,13 +265,16 @@ export default function CharListEditor({ onClose }) {
 
         {showDropdown && (
           <div className={styles.presetDropdown} aria-label="Saved presets">
-            {totalPresets.length === 0 ? <div className={styles.presetDropdownEmpty}>No presets saved yet.</div> : totalPresets.map(preset => (
-              <div key={`${preset.packaged ? 'packaged' : 'account'}:${preset.id}`} className={styles.presetDropdownItem}>
-                <button type="button" className={styles.presetDropdownItemLoadArea} disabled={busy} onClick={() => handleLoadPreset(preset)}>
+            {totalPresets.length === 0 ? <div className={styles.presetDropdownEmpty}>No presets saved yet.</div> : totalPresets.map(({ preset, packaged }) => (
+              <div key={`${packaged ? 'packaged' : 'account'}:${preset.id}`} className={styles.presetDropdownItem}>
+                <button type="button" className={styles.presetDropdownItemLoadArea} disabled={busy} title={`Load preset ${preset.name} into the draft`} onClick={() => handleLoadPreset(preset, packaged)}>
                   <span className={styles.presetItemName}>{preset.name}</span>
                   <span className={styles.charIdBadge}>{getPresetLocation(preset, browserStorage)}</span>
                 </button>
-                {!preset.packaged && !isPackagedPreset(preset) && (
+                {!packaged && Array.isArray(preset.data) && (
+                  <button type="button" className="rpg-btn-sm" disabled={busy || !serverReady} aria-label={`Overwrite preset ${preset.name}`} onClick={() => handleSavePreset(preset)}>Overwrite</button>
+                )}
+                {!packaged && !isPackagedPreset(preset) && (
                   <button type="button" className="rpg-btn-del-text" disabled={busy} title={`Delete preset ${preset.name}`} aria-label={`Delete preset ${preset.name}`} onClick={() => handleDeletePreset(preset)}>×</button>
                 )}
               </div>
